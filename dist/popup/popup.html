@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Audio Recorder</title>
+  <script type="module" crossorigin src="/popup/popup.js"></script>
+  <link rel="modulepreload" crossorigin href="/constants.js">
+  <link rel="stylesheet" crossorigin href="/popup.css">
+</head>
+<body>
+    <div class="app-container">
+        <header>
+            <div class="logo-container">
+                <div class="recording-dot" id="recordingDot"></div>
+                <h1>Recorder Pro</h1>
+            </div>
+            <div class="timer" id="timeDisplay">00:00:00</div>
+        </header>
+
+        <main>
+            <div class="visualizer-container">
+                <!-- Eye-candy Canvas Visualizer -->
+                <canvas id="waveformCanvas"></canvas>
+            </div>
+            
+            <div class="controls">
+                <p id="statusText" class="status-ready">Ready to record</p>
+                <span id="autoPauseBadge" class="auto-pause-badge hidden">⏸ Auto-Paused</span>
+                <div class="btn-row">
+                    <button id="pauseBtn" class="secondary-btn hidden">
+                        <span id="pauseBtnText">Pause</span>
+                    </button>
+                    <button id="recordBtn" class="primary-btn">
+                        <span id="btnText">Start Recording</span>
+                    </button>
+                </div>
+            </div>
+
+            <div class="options">
+                <label class="toggle-switch">
+                    <input type="checkbox" id="drmToggle">
+                    <span class="slider"></span>
+                    <span class="label-text">DRM Bypass (Desktop Capture)</span>
+                </label>
+                <label class="toggle-switch">
+                    <input type="checkbox" id="autoPauseToggle" checked>
+                    <span class="slider"></span>
+                    <span class="label-text">Auto-pause with video</span>
+                </label>
+            </div>
+        </main>
+
+        <p id="errorMsg" class="error-msg hidden"></p>
+    </div>
+</body>
+</html>
