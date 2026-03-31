@@ -14,6 +14,7 @@ export default defineConfig({
       manifest: 'manifest.json',
       additionalInputs: [
         'offscreen/offscreen.html',
+        'options/options.html',
         'content/media-monitor.js'
       ]
     }),

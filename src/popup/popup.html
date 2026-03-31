@@ -8,6 +8,15 @@
 </head>
 <body>
     <div class="app-container">
+        <div id="recoveryBanner" class="recovery-banner hidden">
+            <div class="banner-content">
+                <p>⚠️ Unsaved recording found!</p>
+                <div class="banner-actions">
+                    <button id="recoverBtn" class="banner-btn primary">Recover</button>
+                    <button id="dismissRecoveryBtn" class="banner-btn secondary">Discard</button>
+                </div>
+            </div>
+        </div>
         <header>
             <div class="logo-container">
                 <div class="recording-dot" id="recordingDot"></div>
@@ -37,17 +46,16 @@
 
             <div class="options">
                 <label class="toggle-switch">
-                    <input type="checkbox" id="drmToggle">
-                    <span class="slider"></span>
-                    <span class="label-text">DRM Bypass (Desktop Capture)</span>
-                </label>
-                <label class="toggle-switch">
                     <input type="checkbox" id="autoPauseToggle" checked>
                     <span class="slider"></span>
                     <span class="label-text">Auto-pause with video</span>
                 </label>
             </div>
         </main>
+        
+        <footer class="popup-footer">
+            <button id="settingsBtn" class="icon-btn" title="Settings">⚙️</button>
+        </footer>
 
         <p id="errorMsg" class="error-msg hidden"></p>
     </div>

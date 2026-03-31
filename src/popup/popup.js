@@ -1,5 +1,6 @@
 import { MESSAGES } from '../messaging/messages.js';
 import { RECORDING_STATES } from '../shared/constants.js';
+import { getChunkCount } from '../storage/RecordingStore.js';
 
 let currentState = RECORDING_STATES.INACTIVE;
 let timerInterval = null;
@@ -76,10 +77,13 @@ document.addEventListener('DOMContentLoaded', async () => {
         pauseBtn: document.getElementById('pauseBtn'),
         pauseBtnText: document.getElementById('pauseBtnText'),
         error: document.getElementById('errorMsg'),
-        drmToggle: document.getElementById('drmToggle'),
         autoPauseToggle: document.getElementById('autoPauseToggle'),
         autoPauseBadge: document.getElementById('autoPauseBadge'),
-        canvas: document.getElementById('waveformCanvas')
+        canvas: document.getElementById('waveformCanvas'),
+        settingsBtn: document.getElementById('settingsBtn'),
+        recoveryBanner: document.getElementById('recoveryBanner'),
+        recoverBtn: document.getElementById('recoverBtn'),
+        dismissRecoveryBtn: document.getElementById('dismissRecoveryBtn')
     };
 
     try {
@@ -96,6 +100,19 @@ document.addEventListener('DOMContentLoaded', async () => {
     } catch (e) {
         console.error("Could not fetch initial state: ", e);
         drawVisualizer('idle');
+    }
+
+    // Check for orphaned chunks for recovery banner
+    try {
+        const count = await getChunkCount();
+        if (count > 0) {
+            const stateResp = await chrome.runtime.sendMessage({ type: MESSAGES.GET_RECORDING_STATE });
+            if (stateResp && stateResp.state === RECORDING_STATES.INACTIVE) {
+                ui.recoveryBanner.classList.remove('hidden');
+            }
+        }
+    } catch (e) {
+        console.warn("Storage check failed:", e);
     }
 
     chrome.runtime.onMessage.addListener((request) => {
@@ -116,18 +133,54 @@ document.addEventListener('DOMContentLoaded', async () => {
             enabled: ui.autoPauseToggle.checked
         }).catch(() => {});
     });
+
+    if (ui.settingsBtn) {
+        ui.settingsBtn.addEventListener('click', () => {
+            try {
+                if (chrome.runtime.openOptionsPage) {
+                    chrome.runtime.openOptionsPage((err) => {
+                        if (chrome.runtime.lastError) {
+                            console.warn("openOptionsPage failed, falling back to tabs.create:", chrome.runtime.lastError.message);
+                            chrome.tabs.create({ url: 'options/options.html' });
+                        }
+                    });
+                } else {
+                    chrome.tabs.create({ url: 'options/options.html' });
+                }
+            } catch (err) {
+                console.error("Critical failure opening options:", err);
+                chrome.tabs.create({ url: 'options/options.html' });
+            }
+        });
+    }
 });
 
 async function toggleRecording() {
     ui.error.classList.add('hidden');
     
     if (currentState === RECORDING_STATES.INACTIVE) {
+        // If recovery banner is active, warn user
+        if (!ui.recoveryBanner.classList.contains('hidden')) {
+            if (!confirm('You have an unsaved recording. Starting a new one will delete it forever! Proceed anyway?')) {
+                return;
+            }
+            ui.recoveryBanner.classList.add('hidden');
+        }
+
         updateUI(RECORDING_STATES.STARTING);
         try {
+            const prefs = await chrome.storage.local.get({
+                audioFormat: 'wav',
+                drmBypass: false,
+                autoSave: false
+            });
+
             const resp = await chrome.runtime.sendMessage({ 
                 type: MESSAGES.START_RECORDING,
-                drmBypass: ui.drmToggle.checked,
-                autoPause: ui.autoPauseToggle.checked
+                drmBypass: prefs.drmBypass,
+                autoPause: ui.autoPauseToggle.checked,
+                audioFormat: prefs.audioFormat,
+                autoSave: prefs.autoSave
             });
             if (!resp || !resp.success) {
                 throw new Error((resp && resp.error) ? resp.error : 'Connection error.');
@@ -180,8 +233,8 @@ function updateUI(state) {
     ui.autoPauseBadge.classList.add('hidden');
     
     // Lock both toggles while recording
+    // Lock auto-pause toggle while recording
     const isInactive = (state === RECORDING_STATES.INACTIVE);
-    ui.drmToggle.disabled = !isInactive;
     ui.autoPauseToggle.disabled = !isInactive;
     
     if (state === RECORDING_STATES.INACTIVE) {
@@ -264,4 +317,45 @@ function stopTimer() {
 function showError(msg) {
     ui.error.textContent = msg;
     ui.error.classList.remove('hidden');
+}
+
+// ── Recovery Handlers ──
+
+if (ui.recoverBtn) {
+    ui.recoverBtn.addEventListener('click', async () => {
+        try {
+            ui.recoverBtn.disabled = true;
+            ui.recoverBtn.textContent = 'Recovering...';
+            const resp = await chrome.runtime.sendMessage({ 
+                type: MESSAGES.RECOVER_RECORDING,
+                target: 'offscreen'
+            });
+            if (resp && resp.success) {
+                ui.recoveryBanner.classList.add('hidden');
+            } else {
+                throw new Error(resp.error || 'Recovery failed.');
+            }
+        } catch (err) {
+            showError("Recovery error: " + err.message);
+        } finally {
+            ui.recoverBtn.disabled = false;
+            ui.recoverBtn.textContent = 'Recover';
+        }
+    });
+}
+
+if (ui.dismissRecoveryBtn) {
+    ui.dismissRecoveryBtn.addEventListener('click', async () => {
+        if (confirm('Are you sure you want to delete the unsaved recording?')) {
+            try {
+                await chrome.runtime.sendMessage({ 
+                    type: MESSAGES.CLEAR_RECOVERY,
+                    target: 'offscreen'
+                });
+                ui.recoveryBanner.classList.add('hidden');
+            } catch (err) {
+                console.error("Clear failed:", err);
+            }
+        }
+    });
 }

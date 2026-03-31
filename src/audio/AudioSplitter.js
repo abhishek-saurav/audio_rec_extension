@@ -62,7 +62,8 @@ export class AudioSplitter {
 
     return {
       recordStream: this.streamDestination.stream,
-      audioContext: this.audioContext
+      audioContext: this.audioContext,
+      sourceNode: this.sourceNode
     };
   }
 

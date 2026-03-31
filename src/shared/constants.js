@@ -7,8 +7,9 @@ export const RECORDING_STATES = {
 
 export const DB_CONFIG = {
   NAME: 'AudioRecordingDB',
-  VERSION: 1,
+  VERSION: 4,
   CHUNK_STORE: 'chunks',
+  METADATA_STORE: 'metadata',
 };
 
 export const RECORDING_CONFIG = {

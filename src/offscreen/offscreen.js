@@ -2,11 +2,15 @@ import { MESSAGES } from '../messaging/messages.js';
 import { getMediaStream } from '../audio/StreamManager.js';
 import { AudioSplitter } from '../audio/AudioSplitter.js';
 import { RecorderEngine } from '../audio/RecorderEngine.js';
-import { clearChunks, getAllChunks } from '../storage/RecordingStore.js';
+import { WavEncoder, createWavHeader } from '../audio/WavEncoder.js';
+import { clearChunks, getAllChunks, setMetadata, getMetadata, clearMetadata } from '../storage/RecordingStore.js';
 
 let stream = null;
 const splitter = new AudioSplitter();
 const recorder = new RecorderEngine();
+const wavEncoder = new WavEncoder();
+let currentFormat = 'wav';
+
 let keepAlivePort = null;
 let heartbeatInterval = null;
 let webLockResolver = null; // Resolver to release the Web Lock
@@ -18,7 +22,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.type === MESSAGES.START_RECORDING) {
-    startRecording(request.streamId, request.drmBypass)
+    startRecording(request.streamId, request.drmBypass, request.audioFormat)
       .then(() => sendResponse({ success: true }))
       .catch((error) => {
         console.error('Error starting offscreen recording:', error);
@@ -36,9 +40,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.type === MESSAGES.PAUSE_RECORDING) {
     try {
-      console.log('[Offscreen] Pausing recorder. MediaRecorder state:', recorder.mediaRecorder?.state);
-      recorder.pause();
-      console.log('[Offscreen] Paused. New state:', recorder.mediaRecorder?.state);
+      if (currentFormat === 'wav') {
+        wavEncoder.pause();
+      } else {
+        recorder.pause();
+      }
       sendResponse({ success: true });
     } catch (err) {
       console.error('[Offscreen] Pause error:', err);
@@ -49,15 +55,31 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.type === MESSAGES.RESUME_RECORDING) {
     try {
-      console.log('[Offscreen] Resuming recorder. MediaRecorder state:', recorder.mediaRecorder?.state);
-      recorder.resume();
-      console.log('[Offscreen] Resumed. New state:', recorder.mediaRecorder?.state);
+      if (currentFormat === 'wav') {
+        wavEncoder.resume();
+      } else {
+        recorder.resume();
+      }
       sendResponse({ success: true });
     } catch (err) {
       console.error('[Offscreen] Resume error:', err);
       sendResponse({ success: false, error: err.message });
     }
     return false; // Synchronous response
+  }
+
+  if (request.type === MESSAGES.RECOVER_RECORDING) {
+    recoverRecording()
+      .then(() => sendResponse({ success: true }))
+      .catch((err) => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.type === MESSAGES.CLEAR_RECOVERY) {
+    Promise.all([clearChunks(), clearMetadata()])
+      .then(() => sendResponse({ success: true }))
+      .catch((err) => sendResponse({ success: false, error: err.message }));
+    return true;
   }
 });
 
@@ -67,7 +89,7 @@ function setupKeepAlive() {
     // If the service worker crashes or updates, port disconnects
     console.warn("Service worker disconnected. Auto-stopping recording.");
     stopHeartbeat();
-    if (recorder.isActive()) {
+    if (recorder.isActive() || wavEncoder.isActive()) {
       stopRecording();
     }
   });
@@ -117,17 +139,30 @@ function releaseWebLock() {
   }
 }
 
-async function startRecording(streamId, drmBypass) {
-  if (recorder.isActive()) {
+async function startRecording(streamId, drmBypass, audioFormat = 'wav') {
+  if (recorder.isActive() || wavEncoder.isActive()) {
     throw new Error('Recording is already in progress.');
   }
 
+  currentFormat = audioFormat;
+
   await clearChunks();
+  await setMetadata({
+    format: audioFormat,
+    startTime: Date.now(),
+    sampleRate: 44100 // Hardcoded for now as our splitter uses this
+  });
+
   setupKeepAlive();
   await acquireWebLock();
 
   // 1. Get the source stream
-  stream = await getMediaStream(streamId, drmBypass);
+  try {
+    stream = await getMediaStream(streamId, drmBypass);
+  } catch (err) {
+    cleanupResources();
+    throw err;
+  }
 
   // If the captured tab's audio track ends unexpectedly (tab navigates, stream
   // interrupted), attempt recovery before stopping.
@@ -139,14 +174,18 @@ async function startRecording(streamId, drmBypass) {
   });
 
   // 2. Set up AudioContext to prevent the "Mute" problem
-  const { recordStream, audioContext } = splitter.setup(stream, drmBypass);
+  const { recordStream, audioContext, sourceNode } = splitter.setup(stream, drmBypass);
 
   // 3. Start MediaRecorder (with error callback for diagnostics)
-  recorder.start(recordStream, (error) => {
-    console.error('[Offscreen] MediaRecorder error during recording:', error);
-    // Don't auto-stop on error — the MediaRecorder may recover on its own.
-    // If the error is fatal, the 'stop' event will fire and we'll handle it there.
-  });
+  if (currentFormat === 'wav') {
+    wavEncoder.start(audioContext, sourceNode, (error) => {
+      console.error('[Offscreen] WavEncoder error:', error);
+    });
+  } else {
+    recorder.start(recordStream, (error) => {
+      console.error('[Offscreen] MediaRecorder error during recording:', error);
+    });
+  }
 }
 
 // ── Track-ended grace period ──
@@ -154,7 +193,7 @@ async function startRecording(streamId, drmBypass) {
 // We wait a short period and check if the AudioContext is actually dead
 // before triggering a full stop-and-save.
 async function handleTrackEnded() {
-  if (!recorder.isActive()) return;
+  if (!recorder.isActive() && !wavEncoder.isActive()) return;
 
   const audioCtx = splitter.audioContext;
 
@@ -175,7 +214,7 @@ async function handleTrackEnded() {
   // Re-check: if the stream tracks are all truly ended, stop for real
   const allTracksEnded = !stream || stream.getTracks().every(t => t.readyState === 'ended');
 
-  if (allTracksEnded && recorder.isActive()) {
+  if (allTracksEnded && (recorder.isActive() || wavEncoder.isActive())) {
     console.warn('[Offscreen] All tracks confirmed ended after grace period — saving recording.');
     await stopRecording();
   } else {
@@ -184,11 +223,15 @@ async function handleTrackEnded() {
 }
 
 async function stopRecording() {
-  if (!recorder.isActive()) {
+  if (!recorder.isActive() && !wavEncoder.isActive()) {
     return;
   }
   
-  await recorder.stop();
+  if (currentFormat === 'wav') {
+    await wavEncoder.stop();
+  } else {
+    await recorder.stop();
+  }
   await exportRecording();
   cleanupResources();
 }
@@ -197,30 +240,40 @@ async function exportRecording() {
   const chunks = await getAllChunks();
   if (chunks.length === 0) return;
 
-  const blob = new Blob(chunks, { type: 'audio/webm' });
+  let blob;
+  let extension;
+
+  if (currentFormat === 'wav') {
+    const rawBlob = new Blob(chunks, { type: 'audio/raw' });
+    const headerBlob = createWavHeader(rawBlob.size, 44100, 2, 16);
+    blob = new Blob([headerBlob, rawBlob], { type: 'audio/wav' });
+    extension = 'wav';
+  } else {
+    blob = new Blob(chunks, { type: 'audio/webm' });
+    extension = 'webm';
+  }
   
-  // Convert blob to a data URL so it can cross the context boundary.
-  // Object URLs (blob:...) are scoped to the document that created them
-  // and cannot be accessed by the service worker or chrome.downloads API.
-  const dataUrl = await blobToDataUrl(blob);
+  // Create a blob URL. This is scoped to the extension and accessible by the SW!
+  const objectUrl = URL.createObjectURL(blob);
   
-  // Send the data URL to the Service Worker to trigger download
+  // Send the blob URL to the Service Worker to trigger download
   await chrome.runtime.sendMessage({
     type: MESSAGES.DOWNLOAD_RECORDING,
     target: 'background',
-    url: dataUrl
+    url: objectUrl,
+    extension: extension
   });
 
   await clearChunks();
+  await clearMetadata();
 }
 
-function blobToDataUrl(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => resolve(reader.result);
-    reader.onerror = reject;
-    reader.readAsDataURL(blob);
-  });
+async function recoverRecording() {
+  const metadata = await getMetadata();
+  if (!metadata) throw new Error('No metadata found for recovery.');
+
+  currentFormat = metadata.format;
+  await exportRecording();
 }
 
 function cleanupResources() {

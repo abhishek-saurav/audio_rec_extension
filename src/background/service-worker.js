@@ -42,6 +42,7 @@ const OFFSCREEN_DOCUMENT_PATH = 'offscreen/offscreen.html';
 // ── Auto-pause state ──
 let recordedTabId = null;       // The tab we're capturing
 let autoPauseEnabled = false;   // User preference
+let autoSaveEnabled = false;    // User preference
 let isAutoPaused = false;       // True when we auto-paused (vs user-paused)
 
 // ── Context menu IDs ──
@@ -145,13 +146,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.type === MESSAGES.START_RECORDING) {
-    startRecording(request.drmBypass, request.autoPause)
+    startRecording(request.drmBypass, request.autoPause, request.audioFormat, request.autoSave)
       .then(() => sendResponse({ success: true }))
-      .catch((error) => {
-        console.error("Failed to start recording:", error);
+      .catch((err) => {
+        console.error('Failed to start recording:', err);
         cleanupSession();
         setRecordingState(RECORDING_STATES.INACTIVE);
-        sendResponse({ success: false, error: error.message });
+        sendResponse({ success: false, error: err.message });
       });
     return true;
   }
@@ -225,8 +226,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.type === MESSAGES.DOWNLOAD_RECORDING) {
     chrome.downloads.download({
       url: request.url,
-      filename: `recording_${new Date().getTime()}.webm`,
-      saveAs: true
+      filename: `recording_${new Date().getTime()}.${request.extension || 'webm'}`,
+      saveAs: !autoSaveEnabled
     }, () => {
       closeOffscreenDocument();
     });
@@ -270,12 +271,25 @@ function handleMediaPlaying(sender) {
 
 // ── Recording lifecycle ──
 
-async function startRecording(drmBypass, autoPause) {
+async function startRecording(drmBypass, autoPause, audioFormat, autoSave) {
+  // Fetch defaults from storage if not provided (e.g., from context menu)
+  const prefs = await chrome.storage.local.get({
+    audioFormat: 'wav',
+    autoSave: false
+  });
+
+  const format = audioFormat || prefs.audioFormat;
+  const saveAuto = (autoSave === undefined) ? prefs.autoSave : !!autoSave;
+
   setRecordingState(RECORDING_STATES.STARTING);
   autoPauseEnabled = !!autoPause;
+  autoSaveEnabled = saveAuto;
   isAutoPaused = false;
 
   try {
+    // 0. Ensure we start clean by closing any zombie offscreen documents
+    await closeOffscreenDocument();
+
     // 1. Ensure Offscreen Document exists
     await setupOffscreenDocument();
 
@@ -316,12 +330,12 @@ async function startRecording(drmBypass, autoPause) {
       throw new Error('Could not get media stream ID.');
     }
 
-    // 4. Send the stream ID to the offscreen document
     const offscreenResp = await chrome.runtime.sendMessage({
       type: MESSAGES.START_RECORDING,
       target: 'offscreen',
       streamId: streamId,
-      drmBypass: drmBypass
+      drmBypass: drmBypass,
+      audioFormat: format
     });
 
     if (!offscreenResp || !offscreenResp.success) {

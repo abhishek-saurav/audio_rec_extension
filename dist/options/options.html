@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Audio Recorder Settings</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <script type="module" crossorigin src="/options/options.js"></script>
+  <link rel="modulepreload" crossorigin href="/modulepreload-polyfill.js">
+  <link rel="stylesheet" crossorigin href="/options.css">
+</head>
+<body>
+    <div class="settings-container">
+        <header>
+            <div class="logo-container">
+                <div class="recording-dot"></div>
+                <h1>Recorder Pro Settings</h1>
+            </div>
+            <p class="subtitle">Configure your default recording preferences.</p>
+        </header>
+
+        <main>
+            <section class="settings-group">
+                <h2>Format Configuration</h2>
+                <div class="setting-item">
+                    <div class="setting-info">
+                        <h3>Output Format</h3>
+                        <p>Select the default audio file format produced by the engine. WAV is lossless natively chunked audio but creates larger files. WebM is highly compressed.</p>
+                    </div>
+                    <div class="setting-control">
+                        <select id="audioFormatSelect" class="styled-select">
+                            <option value="wav">WAV (Lossless)</option>
+                            <option value="webm">WebM (Compressed)</option>
+                        </select>
+                    </div>
+                </div>
+            </section>
+
+            <section class="settings-group">
+                <h2>Advanced Behaviors</h2>
+                <div class="setting-item">
+                    <div class="setting-info">
+                        <h3>DRM Bypass (Desktop Capture)</h3>
+                        <p>If enabled, forces a standard desktop screen-recording prompt instead of tab-level recording. This routes audio through the desktop channel to bypass browser-level DRM blocks (like Netflix/Spotify restrictions), but requires manual selection.</p>
+                    </div>
+                    <div class="setting-control">
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="drmBypassToggle">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+                </div>
+                <div class="setting-item">
+                    <div class="setting-info">
+                        <h3>Auto-Save (Skip Save As Dialog)</h3>
+                        <p>If enabled, recordings will be saved instantly to your default Downloads folder when you hit Stop. This is recommended for long-duration recordings to avoid waiting for user interaction.</p>
+                    </div>
+                    <div class="setting-control">
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="autoSaveToggle">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+                </div>
+            </section>
+        </main>
+        
+        <footer>
+            <div id="statusMessage" class="status-msg hidden">Settings saved!</div>
+            <button id="saveBtn" class="primary-btn">Save Preferences</button>
+        </footer>
+    </div>
+</body>
+</html>
