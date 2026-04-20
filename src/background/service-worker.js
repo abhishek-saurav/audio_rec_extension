@@ -370,7 +370,13 @@ async function startRecording(tabId, drmBypass, autoPause, audioFormat, autoSave
     } else {
       streamId = await new Promise((resolve, reject) => {
         chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
-          if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+          if (chrome.runtime.lastError) {
+            const msg = chrome.runtime.lastError.message || '';
+            if (msg.includes('Chrome pages cannot be captured') || msg.includes('activeTab permission')) {
+              return reject(new Error('Cannot record this page — Chrome internal pages (chrome://, extensions, new-tab) cannot be captured. Navigate to a regular website first.'));
+            }
+            return reject(new Error(msg));
+          }
           resolve(id);
         });
       });
