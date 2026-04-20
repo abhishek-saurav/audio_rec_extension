@@ -59,8 +59,8 @@ chrome.action.onClicked.addListener(async () => {
     const win = await chrome.windows.create({
       url: chrome.runtime.getURL('app/app.html'),
       type: 'popup',
-      width: 540,
-      height: 680,
+      width: 580,
+      height: 700,
       focused: true,
     });
     appWindowId = win.id;

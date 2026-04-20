@@ -3,9 +3,10 @@ import { RECORDING_STATES, HISTORY_CONFIG } from '../shared/constants.js';
 import { formatFileSize } from '../shared/utils.js';
 import { getOrphanedSessions } from '../storage/RecordingStore.js';
 
-let allSessions = []; // { tabId, state, tabTitle, startTime, pausedAt, format, isAutoPaused }
-let allTabs = [];     // chrome.Tab[]
+let allSessions = [];
+let allTabs = [];
 let currentFormat = 'mp3';
+let searchQuery = '';
 
 const ui = {};
 
@@ -13,40 +14,40 @@ const ui = {};
 
 function pad(n) { return String(n).padStart(2, '0'); }
 
-function fmtElapsed(seconds) {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = seconds % 60;
-  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+function fmtElapsed(s) {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
 }
 
 function calcElapsed(sess) {
   if (!sess.startTime) return 0;
-  if (sess.state === RECORDING_STATES.PAUSED && sess.pausedAt) {
+  if (sess.state === RECORDING_STATES.PAUSED && sess.pausedAt)
     return Math.max(0, Math.floor((sess.pausedAt - sess.startTime) / 1000));
-  }
   return Math.max(0, Math.floor((Date.now() - sess.startTime) / 1000));
 }
 
 function fmtDuration(ms) {
-  const s = Math.floor(ms / 1000);
-  const m = Math.floor(s / 60);
-  const h = Math.floor(m / 60);
+  const s = Math.floor(ms / 1000), m = Math.floor(s / 60), h = Math.floor(m / 60);
   if (h > 0) return `${h}h ${m % 60}m`;
   if (m > 0) return `${m}m ${s % 60}s`;
   return `${s}s`;
 }
 
 function escHtml(str) {
-  return (str || '')
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function getDomain(url) {
+  if (!url) return '';
+  try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; }
 }
 
 function isRestricted(url) {
   if (!url) return true;
-  return /^(chrome|chrome-extension|edge|about|data|blob):/.test(url);
+  return /^(chrome|chrome-extension|edge|about|data|blob|devtools):/.test(url);
 }
+
+function getSession(tabId) { return allSessions.find(s => s.tabId === tabId) || null; }
 
 function showToast(msg) {
   const t = document.createElement('div');
@@ -56,53 +57,63 @@ function showToast(msg) {
   setTimeout(() => { t.style.opacity = '0'; setTimeout(() => t.remove(), 300); }, 3000);
 }
 
-function getSession(tabId) {
-  return allSessions.find(s => s.tabId === tabId) || null;
-}
-
-// ── Render: Active sessions panel ──
+// ── Render: Active sessions ──
 
 function renderActiveSessions() {
-  const active = allSessions.filter(
-    s => s.state === RECORDING_STATES.RECORDING
-      || s.state === RECORDING_STATES.PAUSED
-      || s.state === RECORDING_STATES.STARTING
+  const active = allSessions.filter(s =>
+    s.state === RECORDING_STATES.RECORDING ||
+    s.state === RECORDING_STATES.PAUSED ||
+    s.state === RECORDING_STATES.STARTING
   );
 
-  ui.activePanel?.classList.toggle('hidden', active.length === 0);
+  ui.activeSection?.classList.toggle('hidden', active.length === 0);
 
-  if (ui.sessionBadge) {
-    if (active.length > 0) {
-      ui.sessionBadge.textContent = `${active.length} recording${active.length > 1 ? 's' : ''}`;
-      ui.sessionBadge.classList.remove('hidden');
-    } else {
-      ui.sessionBadge.classList.add('hidden');
-    }
-  }
-
+  // Header dot
   if (ui.headerDot) {
     ui.headerDot.classList.remove('recording', 'paused');
-    if (active.some(s => s.state === RECORDING_STATES.RECORDING)) {
+    if (active.some(s => s.state === RECORDING_STATES.RECORDING))
       ui.headerDot.classList.add('recording');
-    } else if (active.length > 0) {
+    else if (active.length > 0)
       ui.headerDot.classList.add('paused');
+  }
+
+  // Badge
+  if (ui.recBadge) {
+    if (active.length > 0) {
+      ui.recBadge.textContent = `${active.length} recording${active.length > 1 ? 's' : ''}`;
+      ui.recBadge.classList.remove('hidden');
+    } else {
+      ui.recBadge.classList.add('hidden');
     }
   }
+
+  // Stop All — only show when 2+ sessions
+  if (ui.stopAllBtn) ui.stopAllBtn.classList.toggle('hidden', active.length < 2);
 
   if (!ui.sessionsList) return;
   ui.sessionsList.innerHTML = active.map(sess => {
-    const isPaused = sess.state === RECORDING_STATES.PAUSED;
+    const isPaused  = sess.state === RECORDING_STATES.PAUSED;
     const isStarting = sess.state === RECORDING_STATES.STARTING;
     const elapsed = isStarting ? 0 : calcElapsed(sess);
+    const barsHtml = isPaused
+      ? `<div class="mini-bars">${'<div class="mini-bar paused"></div>'.repeat(4)}</div>`
+      : isStarting
+        ? ''
+        : `<div class="mini-bars">${'<div class="mini-bar"></div>'.repeat(4)}</div>`;
+
     return `
-      <div class="session-item">
-        <div class="session-dot ${isPaused ? 'paused' : ''}"></div>
-        <div class="session-title" title="${escHtml(sess.tabTitle || `Tab ${sess.tabId}`)}">${escHtml(sess.tabTitle || `Tab ${sess.tabId}`)}</div>
-        <span class="session-fmt">${escHtml((sess.format || 'mp3').toUpperCase())}</span>
-        <span class="session-timer" data-sess="${sess.tabId}">${isStarting ? '…' : fmtElapsed(elapsed)}</span>
+      <div class="session-item ${isPaused ? 'paused' : isStarting ? '' : 'recording'}">
+        ${isPaused ? '<div class="session-dot"></div>' : barsHtml}
+        <div class="session-info">
+          <div class="session-title" title="${escHtml(sess.tabTitle || `Tab ${sess.tabId}`)}">${escHtml(sess.tabTitle || `Tab ${sess.tabId}`)}</div>
+          <div class="session-meta-row">
+            <span class="session-timer ${isPaused ? 'paused' : ''}" data-sess="${sess.tabId}">${isStarting ? 'Starting…' : fmtElapsed(elapsed)}</span>
+            <span class="session-fmt">${escHtml((sess.format || 'mp3').toUpperCase())}</span>
+          </div>
+        </div>
         <div class="session-btns">
-          <button class="btn-ico sess-pause" data-tabid="${sess.tabId}" title="${isPaused ? 'Resume' : 'Pause'}" ${isStarting ? 'disabled' : ''}>${isPaused ? '▶' : '⏸'}</button>
-          <button class="btn-ico sess-stop"  data-tabid="${sess.tabId}" title="Stop" ${isStarting ? 'disabled' : ''}>⏹</button>
+          <button class="sess-btn sess-pause" data-tabid="${sess.tabId}" title="${isPaused ? 'Resume' : 'Pause'}" ${isStarting ? 'disabled' : ''}>${isPaused ? '▶' : '⏸'}</button>
+          <button class="sess-btn stop sess-stop" data-tabid="${sess.tabId}" title="Stop & Save" ${isStarting ? 'disabled' : ''}>⏹</button>
         </div>
       </div>`;
   }).join('');
@@ -119,28 +130,43 @@ function renderActiveSessions() {
 
 function renderTabList() {
   if (!ui.tabList) return;
+  const scrollTop = ui.tabList.scrollTop;
 
-  // Group tabs by windowId, preserving order
+  const q = searchQuery.toLowerCase();
+
+  // Group by windowId
   const byWindow = new Map();
   for (const tab of allTabs) {
+    const matches = !q ||
+      (tab.title || '').toLowerCase().includes(q) ||
+      getDomain(tab.url).includes(q);
+    if (!matches) continue;
     if (!byWindow.has(tab.windowId)) byWindow.set(tab.windowId, []);
     byWindow.get(tab.windowId).push(tab);
   }
 
   const windowIds = [...byWindow.keys()];
-  const multiWindow = windowIds.length > 1;
 
+  if (windowIds.length === 0) {
+    ui.tabList.innerHTML = q
+      ? `<div class="no-results">No tabs match "${escHtml(q)}"</div>`
+      : '<div class="empty-state">No tabs available</div>';
+    ui.tabList.scrollTop = scrollTop;
+    return;
+  }
+
+  const multiWindow = windowIds.length > 1;
   let html = '';
   let winIdx = 0;
+
   for (const winId of windowIds) {
     winIdx++;
     if (multiWindow) html += `<div class="window-hdr">Window ${winIdx}</div>`;
-    for (const tab of byWindow.get(winId)) {
-      html += renderTabRow(tab);
-    }
+    for (const tab of byWindow.get(winId)) html += renderTabRow(tab);
   }
 
-  ui.tabList.innerHTML = html || '<div class="empty-state">No tabs available</div>';
+  ui.tabList.innerHTML = html;
+  ui.tabList.scrollTop = scrollTop;
 
   ui.tabList.querySelectorAll('.btn-rec[data-action="start"]').forEach(btn =>
     btn.addEventListener('click', () => startRecording(Number(btn.dataset.tabid)))
@@ -148,65 +174,76 @@ function renderTabList() {
   ui.tabList.querySelectorAll('.btn-rec[data-action="stop"]').forEach(btn =>
     btn.addEventListener('click', () => stopSession(Number(btn.dataset.tabid)))
   );
-  ui.tabList.querySelectorAll('.btn-ico[data-action="pause"]').forEach(btn =>
+  ui.tabList.querySelectorAll('.tab-btn[data-action="pause"]').forEach(btn =>
     btn.addEventListener('click', () => togglePause(Number(btn.dataset.tabid)))
   );
 }
 
 function renderTabRow(tab) {
-  const sess = getSession(tab.id);
-  const isRec     = sess?.state === RECORDING_STATES.RECORDING;
-  const isPaused  = sess?.state === RECORDING_STATES.PAUSED;
+  const sess       = getSession(tab.id);
+  const isRec      = sess?.state === RECORDING_STATES.RECORDING;
+  const isPaused   = sess?.state === RECORDING_STATES.PAUSED;
   const isStarting = sess?.state === RECORDING_STATES.STARTING;
   const restricted = isRestricted(tab.url);
+  const domain     = getDomain(tab.url);
+  const isCurrent  = tab.active;
+
+  const rowClass = isRec ? 'recording' : isPaused ? 'paused' : '';
 
   const faviconHtml = tab.favIconUrl
-    ? `<img class="tab-favicon" src="${escHtml(tab.favIconUrl)}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
+    ? `<img class="tab-favicon" src="${escHtml(tab.favIconUrl)}" alt=""
+          onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
        <div class="tab-favicon-ph" style="display:none">·</div>`
     : `<div class="tab-favicon-ph">·</div>`;
 
+  const currentBadge = isCurrent ? `<span class="tab-current">current</span>` : '';
+
   let stateHtml;
   if (isStarting) {
-    stateHtml = `<button class="btn-rec" disabled>Starting…</button>`;
+    stateHtml = `<button class="btn-rec starting" disabled>Starting…</button>`;
   } else if (isRec) {
-    const elapsed = calcElapsed(sess);
     stateHtml = `
-      <span class="rec-dot"></span>
-      <span class="tab-timer" data-tab="${tab.id}">${fmtElapsed(elapsed)}</span>
-      <button class="btn-ico" data-action="pause" data-tabid="${tab.id}" title="Pause">⏸</button>
+      <span class="tab-rec-dot"></span>
+      <span class="tab-rec-timer" data-tab="${tab.id}">${fmtElapsed(calcElapsed(sess))}</span>
+      <button class="tab-btn" data-action="pause" data-tabid="${tab.id}" title="Pause">⏸</button>
       <button class="btn-rec stop-btn" data-action="stop" data-tabid="${tab.id}">Stop</button>`;
   } else if (isPaused) {
-    const elapsed = calcElapsed(sess);
     stateHtml = `
-      <span class="rec-dot paused"></span>
-      <span class="tab-timer paused" data-tab="${tab.id}">${fmtElapsed(elapsed)}</span>
-      <button class="btn-ico" data-action="pause" data-tabid="${tab.id}" title="Resume">▶</button>
+      <span class="tab-rec-dot paused"></span>
+      <span class="tab-rec-timer paused" data-tab="${tab.id}">${fmtElapsed(calcElapsed(sess))}</span>
+      <button class="tab-btn" data-action="pause" data-tabid="${tab.id}" title="Resume">▶</button>
       <button class="btn-rec stop-btn" data-action="stop" data-tabid="${tab.id}">Stop</button>`;
   } else {
-    const title = restricted ? 'Cannot record this page' : 'Start recording this tab';
-    stateHtml = `<button class="btn-rec" data-action="start" data-tabid="${tab.id}" ${restricted ? 'disabled' : ''} title="${title}">Record</button>`;
+    const tipText = restricted ? 'Cannot record this page' : 'Record this tab';
+    stateHtml = `<button class="btn-rec" data-action="start" data-tabid="${tab.id}"
+      ${restricted ? 'disabled' : ''} title="${tipText}">Record</button>`;
   }
 
   return `
-    <div class="tab-row">
-      ${faviconHtml}
-      <div class="tab-title${restricted ? ' muted' : ''}" title="${escHtml(tab.title || tab.url)}">${escHtml(tab.title || tab.url || 'Untitled')}</div>
+    <div class="tab-row ${rowClass}">
+      <div class="tab-favicon-wrap">${faviconHtml}</div>
+      <div class="tab-info">
+        <div class="tab-title-row">
+          <span class="tab-title${restricted ? ' muted' : ''}" title="${escHtml(tab.title || tab.url)}">${escHtml(tab.title || tab.url || 'Untitled')}</span>
+          ${currentBadge}
+        </div>
+        ${domain ? `<div class="tab-domain">${escHtml(domain)}</div>` : ''}
+      </div>
       <div class="tab-state">${stateHtml}</div>
     </div>`;
 }
 
-// ── Live timer tick ──
+// ── Live timer tick (no DOM re-renders) ──
 
 function tickTimers() {
-  allSessions.forEach(sess => {
-    if (sess.state !== RECORDING_STATES.RECORDING && sess.state !== RECORDING_STATES.PAUSED) return;
-    const elapsed = calcElapsed(sess);
-    const fmt = fmtElapsed(elapsed);
-    const sessEl = ui.sessionsList?.querySelector(`.session-timer[data-sess="${sess.tabId}"]`);
-    if (sessEl) sessEl.textContent = fmt;
-    const tabEl = ui.tabList?.querySelector(`.tab-timer[data-tab="${sess.tabId}"]`);
-    if (tabEl) tabEl.textContent = fmt;
-  });
+  for (const sess of allSessions) {
+    if (sess.state !== RECORDING_STATES.RECORDING && sess.state !== RECORDING_STATES.PAUSED) continue;
+    const fmt = fmtElapsed(calcElapsed(sess));
+    const sEl = ui.sessionsList?.querySelector(`.session-timer[data-sess="${sess.tabId}"]`);
+    if (sEl) sEl.textContent = fmt;
+    const tEl = ui.tabList?.querySelector(`.tab-rec-timer[data-tab="${sess.tabId}"]`);
+    if (tEl) tEl.textContent = fmt;
+  }
 }
 
 // ── Controls ──
@@ -216,11 +253,10 @@ async function startRecording(tabId) {
   const drmBypass = ui.drmToggle?.checked ?? false;
   const autoPause = ui.autoPauseToggle?.checked ?? true;
 
-  // Optimistic STARTING state while SW works
-  const existing = allSessions.findIndex(s => s.tabId === tabId);
-  const optimistic = { tabId, state: RECORDING_STATES.STARTING, tabTitle: tab?.title || '', startTime: 0, pausedAt: 0, format: currentFormat, isAutoPaused: false };
-  if (existing >= 0) allSessions[existing] = optimistic;
-  else allSessions.push(optimistic);
+  // Optimistic STARTING
+  const idx = allSessions.findIndex(s => s.tabId === tabId);
+  const entry = { tabId, state: RECORDING_STATES.STARTING, tabTitle: tab?.title || '', startTime: 0, pausedAt: 0, format: currentFormat, isAutoPaused: false };
+  if (idx >= 0) allSessions[idx] = entry; else allSessions.push(entry);
   renderActiveSessions();
   renderTabList();
 
@@ -229,15 +265,12 @@ async function startRecording(tabId) {
     const resp = await chrome.runtime.sendMessage({
       type: MESSAGES.START_RECORDING,
       target: 'background',
-      tabId,
-      drmBypass,
-      autoPause,
+      tabId, drmBypass, autoPause,
       audioFormat: currentFormat,
       autoSave: prefs.autoSave,
     });
     if (!resp?.success) throw new Error(resp?.error || 'Failed to start recording');
   } catch (err) {
-    // Roll back optimistic entry
     allSessions = allSessions.filter(s => !(s.tabId === tabId && s.state === RECORDING_STATES.STARTING));
     renderActiveSessions();
     renderTabList();
@@ -250,6 +283,13 @@ async function stopSession(tabId) {
     const resp = await chrome.runtime.sendMessage({ type: MESSAGES.STOP_RECORDING, target: 'background', tabId });
     if (!resp?.success) throw new Error(resp?.error || 'Failed to stop');
   } catch (err) { showToast(err.message || 'Error stopping'); }
+}
+
+async function stopAll() {
+  const active = allSessions.filter(s =>
+    s.state === RECORDING_STATES.RECORDING || s.state === RECORDING_STATES.PAUSED
+  );
+  await Promise.all(active.map(s => stopSession(s.tabId)));
 }
 
 async function togglePause(tabId) {
@@ -286,9 +326,11 @@ async function renderHistory() {
       ].filter(Boolean);
       return `
         <div class="history-item">
-          <span class="history-icon">${escHtml((item.format || 'mp3').toUpperCase())}</span>
-          <div class="history-name" title="${escHtml(item.filename || item.title)}">${escHtml(item.title || 'Recording')}</div>
-          <div class="history-meta">${escHtml(parts.join(' · '))}</div>
+          <span class="history-fmt">${escHtml((item.format || 'mp3').toUpperCase())}</span>
+          <div class="history-info">
+            <div class="history-name" title="${escHtml(item.filename || item.title)}">${escHtml(item.title || 'Recording')}</div>
+            <div class="history-meta">${escHtml(parts.join(' · '))}</div>
+          </div>
         </div>`;
     }).join('');
   } catch (err) { console.warn('[App] History render failed:', err); }
@@ -301,13 +343,13 @@ function setupFormat() {
     currentFormat = prefs.audioFormat || 'mp3';
     applyFormat(currentFormat);
   });
-  ui.fmtPills?.querySelectorAll('.fmt-pill').forEach(pill => {
+  ui.fmtPills?.querySelectorAll('.fmt-pill').forEach(pill =>
     pill.addEventListener('click', () => {
       currentFormat = pill.dataset.fmt;
       chrome.storage.local.set({ audioFormat: currentFormat });
       applyFormat(currentFormat);
-    });
-  });
+    })
+  );
 }
 
 function applyFormat(fmt) {
@@ -320,44 +362,42 @@ function applyFormat(fmt) {
 
 document.addEventListener('DOMContentLoaded', async () => {
   Object.assign(ui, {
-    headerDot:      document.getElementById('headerDot'),
-    sessionBadge:   document.getElementById('sessionBadge'),
-    activePanel:    document.getElementById('activePanel'),
-    sessionsList:   document.getElementById('sessionsList'),
-    tabList:        document.getElementById('tabList'),
-    fmtPills:       document.getElementById('fmtPills'),
-    drmToggle:      document.getElementById('drmToggle'),
+    headerDot:       document.getElementById('headerDot'),
+    recBadge:        document.getElementById('recBadge'),
+    activeSection:   document.getElementById('activeSection'),
+    sessionsList:    document.getElementById('sessionsList'),
+    stopAllBtn:      document.getElementById('stopAllBtn'),
+    tabList:         document.getElementById('tabList'),
+    tabSearch:       document.getElementById('tabSearch'),
+    searchClear:     document.getElementById('searchClear'),
+    fmtPills:        document.getElementById('fmtPills'),
+    drmToggle:       document.getElementById('drmToggle'),
     autoPauseToggle: document.getElementById('autoPauseToggle'),
-    historyList:    document.getElementById('historyList'),
+    historyList:     document.getElementById('historyList'),
     clearHistoryBtn: document.getElementById('clearHistoryBtn'),
-    recoveryBanner: document.getElementById('recoveryBanner'),
-    recoverySub:    document.getElementById('recoverySub'),
-    recoverBtn:     document.getElementById('recoverBtn'),
-    dismissBtn:     document.getElementById('dismissBtn'),
-    settingsBtn:    document.getElementById('settingsBtn'),
+    recoveryBanner:  document.getElementById('recoveryBanner'),
+    recoverySub:     document.getElementById('recoverySub'),
+    recoverBtn:      document.getElementById('recoverBtn'),
+    dismissBtn:      document.getElementById('dismissBtn'),
+    settingsBtn:     document.getElementById('settingsBtn'),
   });
 
   setupFormat();
 
-  // Restore persisted prefs
+  // Restore toggles
   chrome.storage.local.get({ drmBypass: false }, prefs => {
     if (ui.drmToggle) ui.drmToggle.checked = prefs.drmBypass;
   });
-  if (ui.drmToggle) {
-    ui.drmToggle.addEventListener('change', () =>
-      chrome.storage.local.set({ drmBypass: ui.drmToggle.checked })
-    );
-  }
+  ui.drmToggle?.addEventListener('change', () =>
+    chrome.storage.local.set({ drmBypass: ui.drmToggle.checked })
+  );
 
-  // Load data
-  try {
-    const resp = await chrome.runtime.sendMessage({ type: MESSAGES.GET_ALL_SESSIONS });
-    allSessions = resp?.sessions || [];
-  } catch {}
-
-  try {
-    allTabs = await chrome.tabs.query({});
-  } catch {}
+  // Load data in parallel
+  const [sessResp] = await Promise.allSettled([
+    chrome.runtime.sendMessage({ type: MESSAGES.GET_ALL_SESSIONS }),
+    chrome.tabs.query({}).then(tabs => { allTabs = tabs; }),
+  ]);
+  if (sessResp.status === 'fulfilled') allSessions = sessResp.value?.sessions || [];
 
   renderActiveSessions();
   renderTabList();
@@ -366,18 +406,31 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Recovery check
   try {
     const orphaned = await getOrphanedSessions();
-    const anyActive = allSessions.some(s => s.state !== RECORDING_STATES.INACTIVE);
-    if (orphaned.length > 0 && !anyActive) {
+    if (orphaned.length > 0 && !allSessions.some(s => s.state !== RECORDING_STATES.INACTIVE)) {
       const count = orphaned.reduce((n, s) => n + s.chunkCount, 0);
       if (ui.recoverySub) ui.recoverySub.textContent = `${orphaned.length} session(s) · ${count} chunks`;
       ui.recoveryBanner?.classList.remove('hidden');
     }
   } catch {}
 
-  // Live timers
+  // Timer tick
   setInterval(tickTimers, 1000);
 
-  // ── RECORDING_STATE broadcasts from SW ──
+  // ── Search ──
+  ui.tabSearch?.addEventListener('input', () => {
+    searchQuery = ui.tabSearch.value.trim();
+    ui.searchClear?.classList.toggle('hidden', !searchQuery);
+    renderTabList();
+  });
+  ui.searchClear?.addEventListener('click', () => {
+    if (ui.tabSearch) ui.tabSearch.value = '';
+    searchQuery = '';
+    ui.searchClear?.classList.add('hidden');
+    renderTabList();
+    ui.tabSearch?.focus();
+  });
+
+  // ── RECORDING_STATE from SW ──
   chrome.runtime.onMessage.addListener((request) => {
     if (request.type !== MESSAGES.RECORDING_STATE) return;
     const { tabId, state } = request;
@@ -388,16 +441,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     } else {
       const prev = idx >= 0 ? allSessions[idx] : null;
       const updated = {
-        tabId,
-        state,
-        tabTitle:    request.tabTitle   ?? prev?.tabTitle   ?? '',
-        startTime:   request.startTime  ?? prev?.startTime  ?? 0,
-        pausedAt:    request.pausedAt   ?? prev?.pausedAt   ?? 0,
-        format:      prev?.format       ?? currentFormat,
+        tabId, state,
+        tabTitle:    request.tabTitle  ?? prev?.tabTitle  ?? '',
+        startTime:   request.startTime ?? prev?.startTime ?? 0,
+        pausedAt:    request.pausedAt  ?? prev?.pausedAt  ?? 0,
+        format:      prev?.format      ?? currentFormat,
         isAutoPaused: !!request.isAutoPaused,
       };
-      if (idx >= 0) allSessions[idx] = updated;
-      else allSessions.push(updated);
+      if (idx >= 0) allSessions[idx] = updated; else allSessions.push(updated);
     }
 
     renderActiveSessions();
@@ -405,12 +456,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (state === RECORDING_STATES.INACTIVE) renderHistory();
   });
 
-  // Keep tab list fresh as the user navigates
+  // Keep tab list fresh
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (!changeInfo.title && !changeInfo.favIconUrl && changeInfo.status !== 'complete') return;
     const idx = allTabs.findIndex(t => t.id === tabId);
     if (idx >= 0) allTabs[idx] = { ...allTabs[idx], ...tab };
     else allTabs.push(tab);
+    renderTabList();
+  });
+
+  chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+    // Mark the newly active tab and unmark the old one within that window
+    for (const t of allTabs) {
+      if (t.windowId === windowId) t.active = (t.id === tabId);
+    }
     renderTabList();
   });
 
@@ -425,6 +484,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   // ── Button handlers ──
+
+  ui.stopAllBtn?.addEventListener('click', stopAll);
 
   ui.clearHistoryBtn?.addEventListener('click', async () => {
     await chrome.storage.local.remove(HISTORY_CONFIG.STORAGE_KEY);

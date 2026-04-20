@@ -6,73 +6,100 @@
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
-  <div class="app">
+<div class="app">
 
-    <header class="app-header">
-      <div class="app-header-left">
-        <div class="header-dot" id="headerDot"></div>
-        <span class="app-title">Audio Tab Recorder</span>
-        <span class="app-version">v4</span>
+  <!-- ── Header ── -->
+  <header class="app-header">
+    <div class="app-header-left">
+      <div class="header-dot" id="headerDot"></div>
+      <span class="app-title">Audio Tab Recorder</span>
+      <span class="app-version">v4</span>
+    </div>
+    <div class="app-header-right">
+      <span class="rec-badge hidden" id="recBadge"></span>
+      <button class="icon-btn" id="settingsBtn" title="Settings">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+          <path d="M6.5 1L6.1 2.8a5 5 0 00-1.3.7L3 3 1.5 5.6l1.8 1.5a5 5 0 000 1.5L1.5 10.1 3 12.7l1.8-.5a5 5 0 001.3.7L6.5 15h3l.4-2.1a5 5 0 001.3-.7l1.8.5 1.5-2.6-1.8-1.5a5 5 0 000-1.5l1.8-1.5L13 3.5l-1.8.5a5 5 0 00-1.3-.7L9.5 1h-3zM8 5.5a2.5 2.5 0 110 5 2.5 2.5 0 010-5z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- ── Recovery banner ── -->
+  <div class="recovery-banner hidden" id="recoveryBanner">
+    <span class="recovery-icon">⚠</span>
+    <div class="recovery-text">
+      <div class="recovery-title">Interrupted recording found</div>
+      <div class="recovery-sub" id="recoverySub"></div>
+    </div>
+    <div class="recovery-btns">
+      <button id="recoverBtn" class="link-btn">Recover</button>
+      <button id="dismissBtn" class="link-btn danger">Discard</button>
+    </div>
+  </div>
+
+  <!-- ── Active sessions ── -->
+  <section class="section hidden" id="activeSection">
+    <div class="section-hdr">
+      <div class="section-hdr-left">
+        <span class="section-label">Active Recordings</span>
       </div>
-      <span class="session-badge hidden" id="sessionBadge"></span>
-    </header>
+      <button class="stop-all-btn hidden" id="stopAllBtn">Stop All</button>
+    </div>
+    <div id="sessionsList"></div>
+  </section>
 
-    <!-- Active sessions -->
-    <section class="panel hidden" id="activePanel">
-      <div class="panel-hdr"><span>Active Recordings</span></div>
-      <div id="sessionsList"></div>
-    </section>
-
-    <!-- Recovery banner -->
-    <div class="recovery-banner hidden" id="recoveryBanner">
-      <div class="recovery-body">
-        <span class="recovery-icon">⚠</span>
-        <div>
-          <div class="recovery-title">Interrupted recording found</div>
-          <div class="recovery-sub" id="recoverySub"></div>
-        </div>
-      </div>
-      <div class="recovery-btns">
-        <button id="recoverBtn" class="btn-link">Recover</button>
-        <button id="dismissBtn" class="btn-link btn-danger">Discard</button>
+  <!-- ── Toolbar: format + options ── -->
+  <div class="toolbar">
+    <div class="toolbar-left">
+      <span class="toolbar-label">Format</span>
+      <div class="fmt-pills" id="fmtPills">
+        <button class="fmt-pill" data-fmt="mp3">MP3</button>
+        <button class="fmt-pill" data-fmt="wav">WAV</button>
+        <button class="fmt-pill" data-fmt="webm">WebM</button>
       </div>
     </div>
-
-    <!-- Tab picker -->
-    <section class="panel">
-      <div class="panel-hdr">
-        <span>Record a Tab</span>
-        <div class="fmt-pills" id="fmtPills">
-          <button class="fmt-pill" data-fmt="mp3">MP3</button>
-          <button class="fmt-pill" data-fmt="wav">WAV</button>
-          <button class="fmt-pill" data-fmt="webm">WebM</button>
-        </div>
-      </div>
-      <div class="options-row">
-        <label class="opt-label"><input type="checkbox" id="drmToggle"> DRM Bypass</label>
-        <label class="opt-label"><input type="checkbox" id="autoPauseToggle" checked> Auto-pause</label>
-      </div>
-      <div id="tabList" class="tab-list">
-        <div class="empty-state">Loading tabs…</div>
-      </div>
-    </section>
-
-    <!-- History -->
-    <section class="panel history-panel">
-      <div class="panel-hdr">
-        <span>Recent Recordings</span>
-        <button class="btn-link hidden" id="clearHistoryBtn">Clear all</button>
-      </div>
-      <div id="historyList">
-        <div class="empty-state">No recordings yet</div>
-      </div>
-    </section>
-
-    <footer class="app-footer">
-      <button id="settingsBtn" class="footer-btn">⚙ Settings</button>
-    </footer>
-
+    <div class="toolbar-right">
+      <label class="toggle-wrap" title="Desktop/DRM audio capture">
+        <input type="checkbox" id="drmToggle" class="toggle-input">
+        <span class="toggle-track"></span>
+        <span class="toggle-lbl">DRM</span>
+      </label>
+      <label class="toggle-wrap" title="Auto-pause recording when video pauses">
+        <input type="checkbox" id="autoPauseToggle" class="toggle-input" checked>
+        <span class="toggle-track"></span>
+        <span class="toggle-lbl">Auto-pause</span>
+      </label>
+    </div>
   </div>
-  <script type="module" src="app.js"></script>
+
+  <!-- ── Tab list ── -->
+  <section class="section tabs-section">
+    <div class="search-wrap">
+      <svg class="search-icon" width="13" height="13" viewBox="0 0 16 16" fill="none">
+        <circle cx="6.5" cy="6.5" r="4.5" stroke="currentColor" stroke-width="1.4"/>
+        <path d="M10 10l3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+      </svg>
+      <input class="search-input" id="tabSearch" type="text" placeholder="Filter tabs…" autocomplete="off" spellcheck="false">
+      <button class="search-clear hidden" id="searchClear" title="Clear">✕</button>
+    </div>
+    <div id="tabList" class="tab-list">
+      <div class="empty-state">Loading tabs…</div>
+    </div>
+  </section>
+
+  <!-- ── History ── -->
+  <section class="section history-section">
+    <div class="section-hdr">
+      <span class="section-label">Recent Recordings</span>
+      <button class="link-btn hidden" id="clearHistoryBtn">Clear all</button>
+    </div>
+    <div id="historyList">
+      <div class="empty-state">No recordings yet</div>
+    </div>
+  </section>
+
+</div>
+<script type="module" src="app.js"></script>
 </body>
 </html>
