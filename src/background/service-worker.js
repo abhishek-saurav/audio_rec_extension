@@ -19,6 +19,7 @@ const pendingDownloads = new Map();
 const KEEP_ALIVE_ALARM = 'recorder-keep-alive';
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen/offscreen.html';
 
+let appWindowId = null;
 let contextMenusReady = false;
 const isEdge = navigator.userAgent.includes('Edg/');
 const menuContext = isEdge ? ['action'] : ['tab'];
@@ -42,6 +43,35 @@ const menuContext = isEdge ? ['action'] : ['tab'];
     }
   } catch {}
 })();
+
+// ── App window ──
+
+chrome.action.onClicked.addListener(async () => {
+  if (appWindowId !== null) {
+    try {
+      await chrome.windows.update(appWindowId, { focused: true });
+      return;
+    } catch {
+      appWindowId = null;
+    }
+  }
+  try {
+    const win = await chrome.windows.create({
+      url: chrome.runtime.getURL('app/app.html'),
+      type: 'popup',
+      width: 540,
+      height: 680,
+      focused: true,
+    });
+    appWindowId = win.id;
+  } catch (err) {
+    console.error('[SW] Failed to open app window:', err);
+  }
+});
+
+chrome.windows.onRemoved.addListener((windowId) => {
+  if (windowId === appWindowId) appWindowId = null;
+});
 
 // ── Keep-alive alarm ──
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -96,8 +126,18 @@ chrome.runtime.onConnect.addListener((port) => {
     if (sessions.size > 0) {
       chrome.action.setBadgeText({ text: '!' });
       chrome.action.setBadgeBackgroundColor({ color: '#FF4444' });
+      // Notify popup and clean up content scripts for each interrupted session
+      for (const tabId of [...sessions.keys()]) {
+        removeFloatingUI(tabId).catch(() => {});
+        removeMediaMonitor(tabId).catch(() => {});
+        chrome.runtime.sendMessage({
+          type: MESSAGES.RECORDING_STATE, tabId,
+          state: RECORDING_STATES.INACTIVE, tabTitle: '', startTime: 0, pausedAt: 0,
+        }).catch(() => {});
+      }
     }
     for (const tabId of [...sessions.keys()]) cleanupSessionLocal(tabId);
+    pendingDownloads.clear();
     persistSessionsToStorage();
   });
 });
@@ -229,19 +269,34 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.type === MESSAGES.DOWNLOAD_RECORDING) {
     const tabId = Number(request.tabId);
-    const pending = pendingDownloads.get(tabId) || {};
+    const pending = pendingDownloads.get(tabId);
     pendingDownloads.delete(tabId);
 
-    const { tabTitle, format, autoSave, duration } = pending;
-    const filename = buildFilename(tabTitle || 'recording', request.extension || 'webm');
-    const size = request.size || 0;
+    // Fallback to live session data for track-end or recovery initiated downloads
+    const liveSess = sessions.get(tabId);
+    const title = pending?.tabTitle || liveSess?.tabTitle || 'recording';
+    const format = pending?.format || liveSess?.format || (request.extension || 'webm');
+    const autoSave = pending?.autoSave ?? liveSess?.autoSave ?? false;
+    const duration = pending?.duration ?? (liveSess?.startTime ? Date.now() - liveSess.startTime : 0);
+
+    // No pending entry means this was a track-end or unexpected stop — clean up SW state
+    if (!pending && liveSess) {
+      removeFloatingUI(tabId).catch(() => {});
+      removeMediaMonitor(tabId).catch(() => {});
+      setRecordingState(tabId, RECORDING_STATES.INACTIVE);
+      cleanupSessionLocal(tabId);
+      persistSessionsToStorage().catch(() => {});
+      if (sessions.size === 0) chrome.alarms.clear(KEEP_ALIVE_ALARM);
+    }
+
+    const filename = buildFilename(title, request.extension || format);
 
     chrome.downloads.download({
       url: request.url,
       filename,
       saveAs: !autoSave,
     }, () => {
-      addToHistory({ title: tabTitle || 'Recording', filename, format, size, duration: duration || 0, date: Date.now() });
+      addToHistory({ title, filename, format, size: request.size || 0, duration, date: Date.now() });
       if (sessions.size === 0 && pendingDownloads.size === 0) {
         closeOffscreenDocument();
       }
@@ -332,7 +387,10 @@ async function startRecording(tabId, drmBypass, autoPause, audioFormat, autoSave
     sess.startTime = Date.now();
     await persistSessionsToStorage();
     setRecordingState(tabId, RECORDING_STATES.RECORDING);
-    chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: 0.4 });
+    // Create alarm only if not already running (Chrome ignores duplicate creates)
+    chrome.alarms.get(KEEP_ALIVE_ALARM, existing => {
+      if (!existing) chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: 0.4 });
+    });
 
   } catch (err) {
     cleanupSessionLocal(tabId);
@@ -346,7 +404,7 @@ async function stopRecording(tabId) {
   const sess = sessions.get(tabId);
   if (!sess) return;
 
-  // Cache metadata for the pending download
+  // Cache metadata before any async ops so it's available for the download
   pendingDownloads.set(tabId, {
     tabTitle: sess.tabTitle,
     format: sess.format,
@@ -357,12 +415,24 @@ async function stopRecording(tabId) {
   await removeMediaMonitor(tabId);
   await removeFloatingUI(tabId);
 
-  await chrome.runtime.sendMessage({ type: MESSAGES.STOP_RECORDING, target: 'offscreen', tabId });
+  try {
+    await chrome.runtime.sendMessage({ type: MESSAGES.STOP_RECORDING, target: 'offscreen', tabId });
+  } catch (err) {
+    // Offscreen may be dead — remove the pending entry so it's not orphaned
+    console.warn('[SW] Offscreen STOP failed:', err.message);
+    pendingDownloads.delete(tabId);
+  }
 
+  // Broadcast INACTIVE while session still in map (for tabTitle etc.)
+  setRecordingState(tabId, RECORDING_STATES.INACTIVE);
   cleanupSessionLocal(tabId);
   await persistSessionsToStorage();
 
-  if (sessions.size === 0) chrome.alarms.clear(KEEP_ALIVE_ALARM);
+  if (sessions.size === 0) {
+    chrome.alarms.clear(KEEP_ALIVE_ALARM);
+    // Close offscreen only when no downloads are still in flight
+    if (pendingDownloads.size === 0) await closeOffscreenDocument();
+  }
   updateGlobalBadge();
 }
 
@@ -457,6 +527,7 @@ function setRecordingState(tabId, newState) {
     isAutoPaused: sess?.isAutoPaused ?? false,
     tabTitle: sess?.tabTitle || '',
     startTime: sess?.startTime || 0,
+    pausedAt: sess?.pausedAt || 0,
   }).catch(() => {});
 
   chrome.tabs.sendMessage(tabId, {
@@ -465,7 +536,6 @@ function setRecordingState(tabId, newState) {
     startTime: sess?.startTime || 0,
   }).catch(() => {});
 
-  const [active] = chrome.tabs?.query ? [] : [];
   updateContextMenusForState(newState);
 }
 
@@ -493,7 +563,7 @@ function updateGlobalBadge(alarmTick = false) {
     return;
   }
 
-  // Recording — update elapsed timer only on alarm tick or state change
+  // Recording — update elapsed timer only on alarm tick, show REC on state change
   if (alarmTick && sess.startTime > 0) {
     const elapsed = Math.floor((Date.now() - sess.startTime) / 1000);
     const m = Math.floor(elapsed / 60);

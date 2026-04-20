@@ -13,6 +13,7 @@ export default defineConfig({
     webExtension({
       manifest: 'manifest.json',
       additionalInputs: [
+        'app/app.html',
         'offscreen/offscreen.html',
         'options/options.html',
         'content/media-monitor.js',
