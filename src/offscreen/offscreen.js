@@ -169,9 +169,9 @@ async function startSession(tabId, streamId, drmBypass, audioFormat = 'wav') {
   sessions.set(tabId, { stream, splitter, recorder, wavEncoder, mp3Encoder, format: audioFormat, tabIdStr });
 
   if (audioFormat === 'wav') {
-    wavEncoder.start(audioContext, sourceNode, onSave, err => console.error('[Offscreen] WavEncoder error:', err));
+    await wavEncoder.start(audioContext, sourceNode, onSave, err => console.error('[Offscreen] WavEncoder error:', err));
   } else if (audioFormat === 'mp3') {
-    mp3Encoder.start(audioContext, sourceNode, onSave, err => console.error('[Offscreen] Mp3Encoder error:', err));
+    await mp3Encoder.start(audioContext, sourceNode, onSave, err => console.error('[Offscreen] Mp3Encoder error:', err));
   } else {
     recorder.start(recordStream, onSave, err => console.error('[Offscreen] MediaRecorder error:', err));
   }
