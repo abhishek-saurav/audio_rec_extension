@@ -361,6 +361,10 @@ function applyFormat(fmt) {
 // ── Init ──
 
 document.addEventListener('DOMContentLoaded', async () => {
+  const { version } = chrome.runtime.getManifest();
+  const vEl = document.getElementById('appVersion');
+  if (vEl) vEl.textContent = `v${version}`;
+
   Object.assign(ui, {
     headerDot:       document.getElementById('headerDot'),
     recBadge:        document.getElementById('recBadge'),
