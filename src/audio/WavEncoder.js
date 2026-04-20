@@ -15,15 +15,16 @@ export class WavEncoder {
     this.flushThresholdBytes = 44100 * 2 * 2 * 5; 
   }
 
-  start(audioContext, sourceNode, onError) {
+  start(audioContext, sourceNode, onSaveChunk, onError) {
     if (this.processor) {
       throw new Error("WAV Recording already in progress");
     }
 
+    this._saveChunk = onSaveChunk || saveChunk;
     this.sampleRate = audioContext.sampleRate;
     this.isRecording = true;
     this.isPaused = false;
-    
+
     this.buffer = [];
     this.bufferLength = 0;
 
@@ -85,7 +86,7 @@ export class WavEncoder {
     this.buffer = [];
     this.bufferLength = 0;
     
-    await saveChunk(blob);
+    await this._saveChunk(blob);
   }
 
   stop() {

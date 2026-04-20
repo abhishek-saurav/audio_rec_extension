@@ -19,11 +19,12 @@ export class Mp3Encoder {
     this.flushThresholdBytes = 80 * 1024; 
   }
 
-  start(audioContext, sourceNode, onError) {
+  start(audioContext, sourceNode, onSaveChunk, onError) {
     if (this.processor) {
       throw new Error("MP3 Recording already in progress");
     }
 
+    this._saveChunk = onSaveChunk || saveChunk;
     this.sampleRate = audioContext.sampleRate;
     this.isRecording = true;
     this.isPaused = false;
@@ -94,7 +95,7 @@ export class Mp3Encoder {
     this.mp3Chunks = [];
     this.chunksByteLength = 0;
     
-    await saveChunk(blob);
+    await this._saveChunk(blob);
   }
 
   stop() {

@@ -7,12 +7,13 @@ export class RecorderEngine {
     this._stoppingIntentionally = false;
   }
 
-  start(stream, onError) {
+  start(stream, onSaveChunk, onError) {
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
       throw new Error("Recording already in progress");
     }
 
     this._stoppingIntentionally = false;
+    this._saveChunk = onSaveChunk || saveChunk;
 
     this.mediaRecorder = new MediaRecorder(stream, {
       mimeType: RECORDING_CONFIG.MIME_TYPE
@@ -20,7 +21,7 @@ export class RecorderEngine {
 
     this.mediaRecorder.ondataavailable = async (event) => {
       if (event.data && event.data.size > 0) {
-        await saveChunk(event.data);
+        await this._saveChunk(event.data);
       }
     };
 

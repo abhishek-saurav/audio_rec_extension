@@ -14,4 +14,6 @@ export const MESSAGES = {
   // Media sync (service worker → content script)
   PAUSE_TAB_MEDIA: 'PAUSE_TAB_MEDIA',
   RESUME_TAB_MEDIA: 'RESUME_TAB_MEDIA',
+  // Multi-tab session management
+  GET_ALL_SESSIONS: 'GET_ALL_SESSIONS',
 };

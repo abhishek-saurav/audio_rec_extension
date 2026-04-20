@@ -1,9 +1,10 @@
 import { MESSAGES } from '../messaging/messages.js';
 import { RECORDING_STATES, HISTORY_CONFIG } from '../shared/constants.js';
-import { getChunkCount } from '../storage/RecordingStore.js';
+import { getOrphanedSessions } from '../storage/RecordingStore.js';
 import { formatFileSize } from '../shared/utils.js';
 
 let currentState = RECORDING_STATES.INACTIVE;
+let myTabId = null;
 let timerInterval = null;
 let timerStart = 0;
 let elapsedBeforePause = 0;
@@ -11,15 +12,15 @@ let animFrame;
 let isAutoPaused = false;
 let currentFormat = 'mp3';
 let currentTabTitle = '';
+let allSessions = []; // cache of all active sessions
 
 let ui = {};
 
-// ── Visualizer — 24-bar column renderer ──
+// ── Visualizer ──
 
 function drawVisualizer(mode) {
   const canvas = ui.canvas;
   if (!canvas) return;
-
   if (animFrame) cancelAnimationFrame(animFrame);
 
   const ctx = canvas.getContext('2d');
@@ -51,38 +52,34 @@ function drawVisualizer(mode) {
         grad.addColorStop(1, 'rgba(63, 185, 80, 0.35)');
         ctx.fillStyle = grad;
         ctx.beginPath();
-        ctx.roundRect ? ctx.roundRect(x, y, barWidth, barH, 2)
-                      : ctx.rect(x, y, barWidth, barH);
+        ctx.roundRect ? ctx.roundRect(x, y, barWidth, barH, 2) : ctx.rect(x, y, barWidth, barH);
         ctx.fill();
       }
       animFrame = requestAnimationFrame(render);
     } else if (mode === 'paused') {
       for (let i = 0; i < BAR_COUNT; i++) {
-        const frozen = (Math.sin(i * 0.8) * 0.4 + 0.6);
+        const frozen = Math.sin(i * 0.8) * 0.4 + 0.6;
         const barH = Math.max(4, frozen * height * 0.55);
         const x = i * (barWidth + BAR_GAP);
         const y = (height - barH) / 2;
         ctx.fillStyle = 'rgba(227, 179, 65, 0.55)';
         ctx.beginPath();
-        ctx.roundRect ? ctx.roundRect(x, y, barWidth, barH, 2)
-                      : ctx.rect(x, y, barWidth, barH);
+        ctx.roundRect ? ctx.roundRect(x, y, barWidth, barH, 2) : ctx.rect(x, y, barWidth, barH);
         ctx.fill();
       }
     } else {
       for (let i = 0; i < BAR_COUNT; i++) {
-        const barH = 2;
         const x = i * (barWidth + BAR_GAP);
-        const y = (height - barH) / 2;
+        const y = (height - 2) / 2;
         ctx.fillStyle = 'rgba(63, 63, 70, 0.4)';
-        ctx.fillRect(x, y, barWidth, barH);
+        ctx.fillRect(x, y, barWidth, 2);
       }
     }
   }
-
   requestAnimationFrame(render);
 }
 
-// ── Recording History ──
+// ── History ──
 
 async function renderHistory() {
   if (!ui.historyList) return;
@@ -95,17 +92,15 @@ async function renderHistory() {
       if (ui.clearHistoryBtn) ui.clearHistoryBtn.classList.add('hidden');
       return;
     }
-
     if (ui.clearHistoryBtn) ui.clearHistoryBtn.classList.remove('hidden');
 
-    ui.historyList.innerHTML = history.map((item) => {
+    ui.historyList.innerHTML = history.map(item => {
       const date = new Date(item.date);
       const dateStr = date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
       const timeStr = date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
       const sizeStr = item.size > 0 ? formatFileSize(item.size) : '';
       const durStr = item.duration > 0 ? fmtDuration(item.duration) : '';
       const meta = [durStr, sizeStr, `${dateStr} ${timeStr}`].filter(Boolean).join(' · ');
-
       return `
         <div class="history-item">
           <span class="history-item-icon">${escHtml((item.format || 'mp3').toUpperCase())}</span>
@@ -113,53 +108,131 @@ async function renderHistory() {
             <div class="history-item-name" title="${escHtml(item.filename || item.title)}">${escHtml(item.title || 'Recording')}</div>
             <div class="history-item-meta">${escHtml(meta)}</div>
           </div>
-        </div>
-      `;
+        </div>`;
     }).join('');
-  } catch (err) {
-    console.warn('[Popup] History render failed:', err);
+  } catch (err) { console.warn('[Popup] History render failed:', err); }
+}
+
+// ── Active sessions list ──
+
+function renderActiveSessions() {
+  const others = allSessions.filter(s => s.tabId !== myTabId);
+
+  if (!ui.sessionsSection) return;
+
+  if (others.length === 0) {
+    ui.sessionsSection.classList.add('hidden');
+    return;
+  }
+  ui.sessionsSection.classList.remove('hidden');
+  if (ui.sessionCount) ui.sessionCount.textContent = String(others.length);
+
+  if (ui.sessionsList) {
+    ui.sessionsList.innerHTML = others.map(sess => {
+      const isRec = sess.state === RECORDING_STATES.RECORDING;
+      const isPaused = sess.state === RECORDING_STATES.PAUSED;
+      const dotClass = isRec ? 'recording' : isPaused ? 'paused' : '';
+      const elapsed = calcElapsed(sess);
+      const pauseIcon = isRec ? '⏸' : '▶';
+      const pauseTitle = isRec ? 'Pause' : 'Resume';
+      return `
+        <div class="session-item">
+          <div class="session-dot ${dotClass}"></div>
+          <div class="session-info">
+            <div class="session-title">${escHtml(sess.tabTitle || `Tab ${sess.tabId}`)}</div>
+            <div class="session-meta" data-tabid="${sess.tabId}">${escHtml((sess.format || 'mp3').toUpperCase())} · ${fmtElapsed(elapsed)}</div>
+          </div>
+          <div class="session-actions">
+            <button class="session-btn session-pause" data-tabid="${sess.tabId}" title="${pauseTitle}">${pauseIcon}</button>
+            <button class="session-btn session-stop" data-tabid="${sess.tabId}" title="Stop">⏹</button>
+          </div>
+        </div>`;
+    }).join('');
+
+    ui.sessionsList.querySelectorAll('.session-stop').forEach(btn => {
+      btn.addEventListener('click', () => stopSession(Number(btn.dataset.tabid)));
+    });
+    ui.sessionsList.querySelectorAll('.session-pause').forEach(btn => {
+      btn.addEventListener('click', () => toggleSessionPause(Number(btn.dataset.tabid)));
+    });
   }
 }
 
-function fmtDuration(ms) {
-  const s = Math.floor(ms / 1000);
-  const m = Math.floor(s / 60);
-  const h = Math.floor(m / 60);
-  if (h > 0) return `${h}h ${m % 60}m`;
-  if (m > 0) return `${m}m ${s % 60}s`;
-  return `${s}s`;
+function updateSessionTimers() {
+  if (!ui.sessionsList) return;
+  const others = allSessions.filter(s => s.tabId !== myTabId);
+  others.forEach(sess => {
+    const el = ui.sessionsList.querySelector(`.session-meta[data-tabid="${sess.tabId}"]`);
+    if (el) {
+      el.textContent = `${(sess.format || 'mp3').toUpperCase()} · ${fmtElapsed(calcElapsed(sess))}`;
+    }
+  });
 }
 
-function escHtml(str) {
-  return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+function calcElapsed(sess) {
+  if (!sess.startTime) return 0;
+  if (sess.state === RECORDING_STATES.PAUSED && sess.pausedAt) {
+    return Math.floor((sess.pausedAt - sess.startTime) / 1000);
+  }
+  return Math.floor((Date.now() - sess.startTime) / 1000);
 }
 
-// ── Badge timer ──
+function fmtElapsed(s) {
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${pad(h)}:${pad(m)}:${pad(sec)}`;
+  return `${pad(m)}:${pad(sec)}`;
+}
+
+function pad(n) { return String(n).padStart(2, '0'); }
+
+async function stopSession(tabId) {
+  try {
+    await chrome.runtime.sendMessage({ type: MESSAGES.STOP_RECORDING, target: 'background', tabId });
+  } catch (err) { showError('Failed to stop: ' + err.message); }
+}
+
+async function toggleSessionPause(tabId) {
+  const sess = allSessions.find(s => s.tabId === tabId);
+  if (!sess) return;
+  const type = sess.state === RECORDING_STATES.RECORDING ? MESSAGES.PAUSE_RECORDING : MESSAGES.RESUME_RECORDING;
+  try {
+    await chrome.runtime.sendMessage({ type, target: 'background', tabId });
+  } catch (err) { showError('Error: ' + err.message); }
+}
+
+// ── Badge ──
 
 function updateBadge(elapsedSeconds) {
-  const m = Math.floor(elapsedSeconds / 60);
-  const s = elapsedSeconds % 60;
-  const text = m >= 10 ? `${m}m` : `${m}:${String(s).padStart(2, '0')}`;
-  chrome.action.setBadgeText({ text }).catch(() => {});
-  chrome.action.setBadgeBackgroundColor({ color: '#3fb950' }).catch(() => {});
+  const activeCount = allSessions.filter(
+    s => s.state === RECORDING_STATES.RECORDING || s.state === RECORDING_STATES.PAUSED
+  ).length;
+
+  if (activeCount > 1) {
+    chrome.action.setBadgeText({ text: String(activeCount) }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: '#58a6ff' }).catch(() => {});
+  } else if (currentState === RECORDING_STATES.RECORDING) {
+    const m = Math.floor(elapsedSeconds / 60);
+    const s = elapsedSeconds % 60;
+    const text = m >= 10 ? `${m}m` : `${m}:${String(s).padStart(2, '0')}`;
+    chrome.action.setBadgeText({ text }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: '#3fb950' }).catch(() => {});
+  }
 }
 
-// ── File size estimation (bytes/sec per format) ──
+// ── Size estimate ──
 
 const SIZE_RATE = { mp3: 16000, wav: 176400, webm: 12000 };
-
-function estimateSize(elapsedSeconds) {
-  return (SIZE_RATE[currentFormat] || 16000) * elapsedSeconds;
-}
+function estimateSize(elapsed) { return (SIZE_RATE[currentFormat] || 16000) * elapsed; }
 
 // ── Format selector ──
 
 function setupFormatSelector() {
-  chrome.storage.local.get({ audioFormat: 'mp3' }, (prefs) => {
+  chrome.storage.local.get({ audioFormat: 'mp3' }, prefs => {
     currentFormat = prefs.audioFormat || 'mp3';
     applyFormatSelector(currentFormat);
   });
-
   ui.formatSelector?.querySelectorAll('.fmt-pill').forEach(pill => {
     pill.addEventListener('click', () => {
       currentFormat = pill.dataset.format;
@@ -183,12 +256,13 @@ function startTimer() {
   timerStart = Date.now();
   timerInterval = setInterval(() => {
     const elapsed = elapsedBeforePause + Math.floor((Date.now() - timerStart) / 1000);
-    const hrs = String(Math.floor(elapsed / 3600)).padStart(2, '0');
-    const mins = String(Math.floor((elapsed % 3600) / 60)).padStart(2, '0');
-    const secs = String(elapsed % 60).padStart(2, '0');
+    const hrs = pad(Math.floor(elapsed / 3600));
+    const mins = pad(Math.floor((elapsed % 3600) / 60));
+    const secs = pad(elapsed % 60);
     if (ui.time) ui.time.textContent = `${hrs}:${mins}:${secs}`;
     if (ui.infoSize) ui.infoSize.textContent = formatFileSize(estimateSize(elapsed));
     updateBadge(elapsed);
+    updateSessionTimers();
   }, 1000);
 }
 
@@ -216,18 +290,15 @@ function updateUI(state) {
 
   if (ui.autoPauseToggle) ui.autoPauseToggle.disabled = !isInactive;
 
-  // Recording dot
   if (ui.dot) {
     ui.dot.classList.toggle('recording', isRecording);
     ui.dot.classList.toggle('paused', isPaused);
   }
 
-  // Timer color
   if (ui.time) {
     ui.time.className = `timer${isRecording ? ' active' : isPaused ? ' paused' : ''}`;
   }
 
-  // Status text
   if (ui.text) {
     const labels = {
       [RECORDING_STATES.INACTIVE]: ['Ready to record', ''],
@@ -242,7 +313,6 @@ function updateUI(state) {
 
   if (ui.autoPauseBadge) ui.autoPauseBadge.classList.toggle('hidden', !isAutoPaused);
 
-  // Tab title
   if (ui.tabInfoRow && ui.tabTitleText) {
     if (isActive && currentTabTitle) {
       ui.tabInfoRow.classList.remove('hidden');
@@ -252,11 +322,9 @@ function updateUI(state) {
     }
   }
 
-  // Format selector vs recording info row
   if (ui.formatSelector) ui.formatSelector.classList.toggle('hidden', isActive);
   if (ui.recordingInfo) ui.recordingInfo.classList.toggle('hidden', !isActive);
 
-  // Action buttons
   if (isInactive || isStarting) {
     if (ui.pauseBtn) ui.pauseBtn.classList.add('hidden');
     if (ui.recordBtn) {
@@ -265,39 +333,20 @@ function updateUI(state) {
       ui.recordBtn.disabled = isStarting;
     }
   } else if (isRecording) {
-    if (ui.pauseBtn) {
-      ui.pauseBtn.classList.remove('hidden');
-      ui.pauseBtn.className = 'btn btn-pause';
-      ui.pauseBtn.textContent = 'Pause';
-    }
-    if (ui.recordBtn) {
-      ui.recordBtn.className = 'btn btn-primary stop';
-      ui.recordBtn.textContent = 'Stop';
-      ui.recordBtn.disabled = false;
-    }
+    if (ui.pauseBtn) { ui.pauseBtn.classList.remove('hidden'); ui.pauseBtn.className = 'btn btn-pause'; ui.pauseBtn.textContent = 'Pause'; }
+    if (ui.recordBtn) { ui.recordBtn.className = 'btn btn-primary stop'; ui.recordBtn.textContent = 'Stop'; ui.recordBtn.disabled = false; }
   } else if (isPaused) {
-    if (ui.pauseBtn) {
-      ui.pauseBtn.classList.remove('hidden');
-      ui.pauseBtn.className = 'btn btn-pause resume';
-      ui.pauseBtn.textContent = 'Resume';
-    }
-    if (ui.recordBtn) {
-      ui.recordBtn.className = 'btn btn-primary stop';
-      ui.recordBtn.textContent = 'Stop';
-      ui.recordBtn.disabled = false;
-    }
+    if (ui.pauseBtn) { ui.pauseBtn.classList.remove('hidden'); ui.pauseBtn.className = 'btn btn-pause resume'; ui.pauseBtn.textContent = 'Resume'; }
+    if (ui.recordBtn) { ui.recordBtn.className = 'btn btn-primary stop'; ui.recordBtn.textContent = 'Stop'; ui.recordBtn.disabled = false; }
   }
 
-  // Timer / visualizer
   if (isInactive) {
-    stopTimer();
-    elapsedBeforePause = 0;
-    isAutoPaused = false;
+    stopTimer(); elapsedBeforePause = 0; isAutoPaused = false;
     if (ui.time) { ui.time.textContent = '00:00:00'; ui.time.className = 'timer'; }
     if (ui.infoSize) ui.infoSize.textContent = '0 B';
     chrome.action.setBadgeText({ text: '' }).catch(() => {});
     drawVisualizer('idle');
-    renderHistory(); // Refresh after recording ends
+    renderHistory();
   } else if (isRecording) {
     startTimer();
     drawVisualizer('active');
@@ -307,7 +356,7 @@ function updateUI(state) {
   }
 }
 
-// ── Toggle recording / pause ──
+// ── Controls ──
 
 async function toggleRecording() {
   if (ui.errorMsg) ui.errorMsg.classList.add('hidden');
@@ -317,49 +366,38 @@ async function toggleRecording() {
       if (!confirm('Discard unsaved recording and start new?')) return;
       ui.recoveryBanner.classList.add('hidden');
     }
-
     updateUI(RECORDING_STATES.STARTING);
     try {
-      const prefs = await chrome.storage.local.get({
-        audioFormat: currentFormat,
-        drmBypass: false,
-        autoSave: false
-      });
-
+      const prefs = await chrome.storage.local.get({ audioFormat: currentFormat, drmBypass: false, autoSave: false });
       const resp = await chrome.runtime.sendMessage({
         type: MESSAGES.START_RECORDING,
+        target: 'background',
+        tabId: myTabId,
         drmBypass: prefs.drmBypass,
         autoPause: ui.autoPauseToggle?.checked ?? true,
         audioFormat: currentFormat,
-        autoSave: prefs.autoSave
+        autoSave: prefs.autoSave,
       });
-
-      if (!resp || !resp.success) throw new Error(resp?.error ?? 'Connection error.');
+      if (!resp?.success) throw new Error(resp?.error ?? 'Connection error.');
     } catch (err) {
       showError(err.message || 'Failed to start recording');
       updateUI(RECORDING_STATES.INACTIVE);
     }
   } else {
     try {
-      const resp = await chrome.runtime.sendMessage({ type: MESSAGES.STOP_RECORDING });
-      if (!resp || !resp.success) throw new Error(resp?.error ?? 'Failed to stop.');
-    } catch (err) {
-      showError(err.message || 'Error stopping recording.');
-    }
+      const resp = await chrome.runtime.sendMessage({ type: MESSAGES.STOP_RECORDING, target: 'background', tabId: myTabId });
+      if (!resp?.success) throw new Error(resp?.error ?? 'Failed to stop.');
+    } catch (err) { showError(err.message || 'Error stopping recording.'); }
   }
 }
 
 async function togglePause() {
   if (ui.errorMsg) ui.errorMsg.classList.add('hidden');
-  const type = currentState === RECORDING_STATES.RECORDING
-    ? MESSAGES.PAUSE_RECORDING
-    : MESSAGES.RESUME_RECORDING;
+  const type = currentState === RECORDING_STATES.RECORDING ? MESSAGES.PAUSE_RECORDING : MESSAGES.RESUME_RECORDING;
   try {
-    const resp = await chrome.runtime.sendMessage({ type });
-    if (!resp || !resp.success) throw new Error(resp?.error ?? 'Failed.');
-  } catch (err) {
-    showError(err.message || 'Error.');
-  }
+    const resp = await chrome.runtime.sendMessage({ type, target: 'background', tabId: myTabId });
+    if (!resp?.success) throw new Error(resp?.error ?? 'Failed.');
+  } catch (err) { showError(err.message || 'Error.'); }
 }
 
 function showError(msg) {
@@ -368,6 +406,19 @@ function showError(msg) {
     ui.errorMsg.classList.remove('hidden');
     setTimeout(() => ui.errorMsg?.classList.add('hidden'), 4000);
   }
+}
+
+function fmtDuration(ms) {
+  const s = Math.floor(ms / 1000);
+  const m = Math.floor(s / 60);
+  const h = Math.floor(m / 60);
+  if (h > 0) return `${h}h ${m % 60}m`;
+  if (m > 0) return `${m}m ${s % 60}s`;
+  return `${s}s`;
+}
+
+function escHtml(str) {
+  return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
 // ── DOMContentLoaded ──
@@ -395,14 +446,32 @@ document.addEventListener('DOMContentLoaded', async () => {
     tabTitleText: document.getElementById('tabTitleText'),
     historyList: document.getElementById('historyList'),
     clearHistoryBtn: document.getElementById('clearHistoryBtn'),
+    sessionsSection: document.getElementById('sessionsSection'),
+    sessionCount: document.getElementById('sessionCount'),
+    sessionsList: document.getElementById('sessionsList'),
   };
 
   setupFormatSelector();
   await renderHistory();
 
-  // Initial state sync
+  // Identify which tab this popup belongs to
   try {
-    const response = await chrome.runtime.sendMessage({ type: MESSAGES.GET_RECORDING_STATE });
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    myTabId = tab?.id || null;
+  } catch {}
+
+  // Load all active sessions
+  try {
+    const sessResp = await chrome.runtime.sendMessage({ type: MESSAGES.GET_ALL_SESSIONS });
+    allSessions = sessResp?.sessions || [];
+  } catch {}
+
+  // Sync current tab state
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: MESSAGES.GET_RECORDING_STATE,
+      tabId: myTabId,
+    });
     if (response?.state) {
       isAutoPaused = !!response.isAutoPaused;
       currentTabTitle = response.tabTitle || '';
@@ -411,50 +480,79 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
 
       if (response.state === RECORDING_STATES.RECORDING || response.state === RECORDING_STATES.PAUSED) {
-        try {
-          const data = await chrome.storage.session.get('recordingStartTime');
-          if (data.recordingStartTime) {
-            elapsedBeforePause = Math.floor((Date.now() - data.recordingStartTime) / 1000);
-            const hrs = String(Math.floor(elapsedBeforePause / 3600)).padStart(2, '0');
-            const mins = String(Math.floor((elapsedBeforePause % 3600) / 60)).padStart(2, '0');
-            const secs = String(elapsedBeforePause % 60).padStart(2, '0');
-            if (ui.time) ui.time.textContent = `${hrs}:${mins}:${secs}`;
-          }
-        } catch { /* non-fatal */ }
+        const base = response.startTime || 0;
+        if (response.state === RECORDING_STATES.PAUSED && response.pausedAt) {
+          elapsedBeforePause = Math.floor((response.pausedAt - base) / 1000);
+        } else if (base) {
+          elapsedBeforePause = Math.floor((Date.now() - base) / 1000);
+        }
+        const hrs = pad(Math.floor(elapsedBeforePause / 3600));
+        const mins = pad(Math.floor((elapsedBeforePause % 3600) / 60));
+        const secs = pad(elapsedBeforePause % 60);
+        if (ui.time) ui.time.textContent = `${hrs}:${mins}:${secs}`;
       }
 
       updateUI(response.state);
     } else {
       drawVisualizer('idle');
     }
-  } catch (e) {
-    console.error('[Popup] Could not fetch initial state:', e);
-    drawVisualizer('idle');
-  }
+  } catch { drawVisualizer('idle'); }
+
+  // Render other sessions
+  renderActiveSessions();
 
   // Recovery check
   try {
-    const count = await getChunkCount();
-    if (count > 0) {
-      const stateResp = await chrome.runtime.sendMessage({ type: MESSAGES.GET_RECORDING_STATE });
+    const orphaned = await getOrphanedSessions();
+    if (orphaned.length > 0) {
+      const stateResp = await chrome.runtime.sendMessage({ type: MESSAGES.GET_RECORDING_STATE, tabId: myTabId });
       if (stateResp?.state === RECORDING_STATES.INACTIVE && ui.recoveryBanner) {
+        const count = orphaned.reduce((n, s) => n + s.chunkCount, 0);
+        const sub = ui.recoveryBanner.querySelector('.recovery-sub');
+        if (sub) sub.textContent = `${orphaned.length} session(s) · ${count} chunks recoverable`;
         ui.recoveryBanner.classList.remove('hidden');
       }
     }
-  } catch (e) {
-    console.warn('[Popup] Storage check failed:', e);
-  }
+  } catch {}
 
-  // Broadcast listener
+  // ── Message listener ──
   chrome.runtime.onMessage.addListener((request) => {
-    if (request.type === MESSAGES.RECORDING_STATE) {
+    if (request.type !== MESSAGES.RECORDING_STATE) return;
+
+    const tabId = request.tabId;
+    const state = request.state;
+
+    // Update allSessions cache
+    const idx = allSessions.findIndex(s => s.tabId === tabId);
+    if (state === RECORDING_STATES.INACTIVE) {
+      if (idx >= 0) allSessions.splice(idx, 1);
+    } else {
+      const updated = {
+        tabId,
+        state,
+        tabTitle: request.tabTitle ?? (idx >= 0 ? allSessions[idx].tabTitle : ''),
+        startTime: request.startTime ?? (idx >= 0 ? allSessions[idx].startTime : 0),
+        pausedAt: request.pausedAt ?? (idx >= 0 ? allSessions[idx].pausedAt : 0),
+        format: idx >= 0 ? allSessions[idx].format : '',
+        isAutoPaused: !!request.isAutoPaused,
+      };
+      if (idx >= 0) allSessions[idx] = updated;
+      else allSessions.push(updated);
+    }
+
+    if (tabId === myTabId) {
       isAutoPaused = !!request.isAutoPaused;
       if (request.tabTitle !== undefined) currentTabTitle = request.tabTitle;
-      updateUI(request.state);
+      if (state === RECORDING_STATES.INACTIVE) {
+        elapsedBeforePause = 0;
+      }
+      updateUI(state);
     }
+
+    renderActiveSessions();
   });
 
-  // Button bindings
+  // ── Button bindings ──
   if (ui.recordBtn) ui.recordBtn.addEventListener('click', toggleRecording);
   if (ui.pauseBtn) ui.pauseBtn.addEventListener('click', togglePause);
 
@@ -463,7 +561,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       chrome.runtime.sendMessage({
         type: 'SET_AUTO_PAUSE',
         target: 'background',
-        enabled: ui.autoPauseToggle.checked
+        tabId: myTabId,
+        enabled: ui.autoPauseToggle.checked,
       }).catch(() => {});
     });
   }
@@ -478,9 +577,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         } else {
           chrome.tabs.create({ url: 'options/options.html' });
         }
-      } catch {
-        chrome.tabs.create({ url: 'options/options.html' });
-      }
+      } catch { chrome.tabs.create({ url: 'options/options.html' }); }
     });
   }
 
@@ -496,22 +593,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       try {
         ui.recoverBtn.disabled = true;
         ui.recoverBtn.textContent = '...';
-        const resp = await chrome.runtime.sendMessage({
-          type: MESSAGES.RECOVER_RECORDING,
-          target: 'background'
-        });
+        const resp = await chrome.runtime.sendMessage({ type: MESSAGES.RECOVER_RECORDING, target: 'background' });
         if (resp?.success) {
           if (ui.recoveryBanner) ui.recoveryBanner.classList.add('hidden');
-        } else {
-          throw new Error(resp?.error || 'Recovery failed.');
-        }
+        } else throw new Error(resp?.error || 'Recovery failed.');
       } catch (err) {
         showError('Recovery error: ' + err.message);
       } finally {
-        if (ui.recoverBtn) {
-          ui.recoverBtn.disabled = false;
-          ui.recoverBtn.textContent = 'Recover';
-        }
+        if (ui.recoverBtn) { ui.recoverBtn.disabled = false; ui.recoverBtn.textContent = 'Recover'; }
       }
     });
   }
@@ -522,9 +611,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         try {
           await chrome.runtime.sendMessage({ type: MESSAGES.CLEAR_RECOVERY, target: 'background' });
           if (ui.recoveryBanner) ui.recoveryBanner.classList.add('hidden');
-        } catch (err) {
-          console.error('[Popup] Clear failed:', err);
-        }
+        } catch (err) { console.error('[Popup] Clear failed:', err); }
       }
     });
   }

@@ -2,257 +2,210 @@ import { MESSAGES } from '../messaging/messages.js';
 import { RECORDING_STATES, HISTORY_CONFIG } from '../shared/constants.js';
 import { buildFilename } from '../shared/utils.js';
 
-let recordingState = RECORDING_STATES.INACTIVE;
+// ── Session store ──
+// Map<tabId (number), SessionData>
+const sessions = new Map();
+/*
+SessionData = {
+  state, tabTitle, startTime, format,
+  autoPause, isAutoPaused, pausedAt, autoSave
+}
+*/
 
-// ── Alarm-based SW keep-alive ──
-// Chrome MV3 service workers can be killed (memory pressure, older Chrome versions)
-// even with an open port. A periodic alarm ensures the SW stays awake during recording.
+// Pending downloads: tabId → { tabTitle, format, autoSave, duration }
+// Held between stopSession() and the DOWNLOAD_RECORDING message from offscreen.
+const pendingDownloads = new Map();
+
 const KEEP_ALIVE_ALARM = 'recorder-keep-alive';
-
-// ── Recover state on service worker restart ──
-// If the SW was killed and restarted, restore the recording state from session storage.
-// This allows us to detect that a recording was interrupted and notify the user.
-(async () => {
-  try {
-    const data = await chrome.storage.session.get(['recordingState', 'recordedTabId']);
-
-    // Allow content scripts to access session storage for timer syncing
-    if (chrome.storage.session.setAccessLevel) {
-      await chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' });
-    }
-
-    if (data.recordingState && data.recordingState !== RECORDING_STATES.INACTIVE) {
-      console.warn('[SW] Restarted while recording was active. Previous state:', data.recordingState);
-      // Recording was in progress but the SW was killed — the offscreen doc is gone.
-      // Mark as interrupted and notify user via badge.
-      recordingState = RECORDING_STATES.INACTIVE;
-      await chrome.storage.session.set({ recordingState: RECORDING_STATES.INACTIVE });
-      chrome.action.setBadgeText({ text: '!' });
-      chrome.action.setBadgeBackgroundColor({ color: '#FF4444' });
-    }
-  } catch (e) {
-    // storage.session may not exist — non-fatal
-  }
-})();
-
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === KEEP_ALIVE_ALARM) {
-    if (recordingState === RECORDING_STATES.INACTIVE) {
-      chrome.alarms.clear(KEEP_ALIVE_ALARM);
-      return;
-    }
-    // Update badge with elapsed recording time when popup is closed
-    if (recordingState === RECORDING_STATES.RECORDING) {
-      chrome.storage.session.get('recordingStartTime').then(data => {
-        if (data.recordingStartTime) {
-          const elapsed = Math.floor((Date.now() - data.recordingStartTime) / 1000);
-          const m = Math.floor(elapsed / 60);
-          const s = elapsed % 60;
-          const text = m >= 10 ? `${m}m` : `${m}:${String(s).padStart(2, '0')}`;
-          chrome.action.setBadgeText({ text }).catch(() => {});
-        }
-      }).catch(() => {});
-    }
-  }
-});
-
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen/offscreen.html';
 
-// ── Auto-pause state ──
-let recordedTabId = null;       // The tab we're capturing
-let autoPauseEnabled = true;    // User preference (default ON to match popup toggle)
-let autoSaveEnabled = false;    // User preference
-let isAutoPaused = false;       // True when we auto-paused (vs user-paused)
-let pausedAt = 0;               // Timestamp when recording was paused
-
-// ── v3.0: Smart filenames + history ──
-let recordingTabTitle = '';         // Captured tab title at recording start
-let recordingSessionStartTime = 0;  // Wall-clock start for duration calculation
-
-// ── Context menu IDs ──
-const MENU_START = 'recorder-start';
-const MENU_STOP = 'recorder-stop';
-const MENU_PAUSE = 'recorder-pause';
-const MENU_RESUME = 'recorder-resume';
 let contextMenusReady = false;
-
-// Edge does NOT support 'tab' context (Chrome-only). Detect the browser and
-// fall back to 'action' context so the menus appear on the extension icon.
 const isEdge = navigator.userAgent.includes('Edg/');
 const menuContext = isEdge ? ['action'] : ['tab'];
 
-// Create context menu items on install/update
+// ── SW restart recovery ──
+(async () => {
+  try {
+    if (chrome.storage.session.setAccessLevel) {
+      await chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' });
+    }
+    const data = await chrome.storage.session.get(['sessions']);
+    const saved = data.sessions || {};
+    const interrupted = Object.values(saved).filter(
+      s => s.state && s.state !== RECORDING_STATES.INACTIVE
+    );
+    if (interrupted.length > 0) {
+      console.warn('[SW] Restarted with', interrupted.length, 'active session(s).');
+      chrome.action.setBadgeText({ text: '!' });
+      chrome.action.setBadgeBackgroundColor({ color: '#FF4444' });
+      await chrome.storage.session.set({ sessions: {} });
+    }
+  } catch {}
+})();
+
+// ── Keep-alive alarm ──
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== KEEP_ALIVE_ALARM) return;
+  if (sessions.size === 0) { chrome.alarms.clear(KEEP_ALIVE_ALARM); return; }
+  updateGlobalBadge(true); // alarm-tick = true → update elapsed timer
+});
+
+// ── Context menus ──
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({
-      id: MENU_START,
-      title: '🎙️ Start Recording This Tab',
-      contexts: menuContext,
-      visible: true,
-    });
-    chrome.contextMenus.create({
-      id: MENU_PAUSE,
-      title: '⏸️ Pause Recording',
-      contexts: menuContext,
-      visible: false,
-    });
-    chrome.contextMenus.create({
-      id: MENU_RESUME,
-      title: '▶️ Resume Recording',
-      contexts: menuContext,
-      visible: false,
-    });
-    chrome.contextMenus.create({
-      id: MENU_STOP,
-      title: '⏹️ Stop Recording',
-      contexts: menuContext,
-      visible: false,
-    }, () => {
+    chrome.contextMenus.create({ id: 'recorder-start', title: '🎙️ Start Recording This Tab', contexts: menuContext, visible: true });
+    chrome.contextMenus.create({ id: 'recorder-pause', title: '⏸️ Pause Recording', contexts: menuContext, visible: false });
+    chrome.contextMenus.create({ id: 'recorder-resume', title: '▶️ Resume Recording', contexts: menuContext, visible: false });
+    chrome.contextMenus.create({ id: 'recorder-stop', title: '⏹️ Stop Recording', contexts: menuContext, visible: false }, () => {
       contextMenusReady = true;
-      if (chrome.runtime.lastError) {
-        console.warn('[SW] Context menu creation error:', chrome.runtime.lastError.message);
-      }
     });
   });
 });
 
-// Handle context menu clicks
 chrome.contextMenus.onClicked.addListener((info, tab) => {
+  const tabId = tab?.id;
+  if (!tabId) return;
   switch (info.menuItemId) {
-    case MENU_START:
-      startRecording(false, autoPauseEnabled)
-        .catch((err) => console.error('[ContextMenu] Start failed:', err));
+    case 'recorder-start':
+      startRecording(tabId, false, true).catch(err => console.error('[CM] Start failed:', err));
       break;
-    case MENU_STOP:
-      stopRecording()
-        .catch((err) => console.error('[ContextMenu] Stop failed:', err));
+    case 'recorder-stop':
+      stopRecording(tabId).catch(err => console.error('[CM] Stop failed:', err));
       break;
-    case MENU_PAUSE:
-      isAutoPaused = false;
-      pauseRecording()
-        .catch((err) => console.error('[ContextMenu] Pause failed:', err));
+    case 'recorder-pause':
+      pauseRecording(tabId).catch(err => console.error('[CM] Pause failed:', err));
       break;
-    case MENU_RESUME:
-      isAutoPaused = false;
-      resumeRecording()
-        .catch((err) => console.error('[ContextMenu] Resume failed:', err));
+    case 'recorder-resume':
+      resumeRecording(tabId).catch(err => console.error('[CM] Resume failed:', err));
       break;
   }
 });
 
-// Keep-alive port from the offscreen document
+// Update context menus when user switches tabs
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  const sess = sessions.get(tabId);
+  updateContextMenusForState(sess?.state || RECORDING_STATES.INACTIVE);
+});
+
+// ── Offscreen keep-alive port ──
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name === 'offscreen-keep-alive') {
-    port.onDisconnect.addListener(() => {
-      console.warn('[SW] Offscreen keep-alive port disconnected. Recording State:', recordingState);
-      chrome.alarms.clear(KEEP_ALIVE_ALARM);
-
-      if (recordingState === RECORDING_STATES.RECORDING || recordingState === RECORDING_STATES.PAUSED) {
-        console.error('[SW] Recording was interrupted! Offscreen document was killed.');
-        chrome.action.setBadgeText({ text: '!' });
-        chrome.action.setBadgeBackgroundColor({ color: '#FF4444' });
-      }
-
-      cleanupSession();
-      setRecordingState(RECORDING_STATES.INACTIVE);
-    });
-  }
+  if (port.name !== 'offscreen-keep-alive') return;
+  port.onDisconnect.addListener(() => {
+    console.warn('[SW] Offscreen disconnected. Active sessions:', sessions.size);
+    chrome.alarms.clear(KEEP_ALIVE_ALARM);
+    if (sessions.size > 0) {
+      chrome.action.setBadgeText({ text: '!' });
+      chrome.action.setBadgeBackgroundColor({ color: '#FF4444' });
+    }
+    for (const tabId of [...sessions.keys()]) cleanupSessionLocal(tabId);
+    persistSessionsToStorage();
+  });
 });
 
+// ── Message router ──
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  if (request.target && request.target !== 'background') {
-    return;
-  }
+  if (request.target && request.target !== 'background') return;
+
+  // Resolve tabId: explicit > content-script sender > null
+  const resolvedTabId = request.tabId
+    ? Number(request.tabId)
+    : (sender.tab?.id ? sender.tab.id : null);
 
   if (request.type === MESSAGES.START_RECORDING) {
-    startRecording(request.drmBypass, request.autoPause, request.audioFormat, request.autoSave)
+    const tabId = resolvedTabId;
+    if (!tabId) { sendResponse({ success: false, error: 'tabId required' }); return false; }
+    startRecording(tabId, request.drmBypass, request.autoPause, request.audioFormat, request.autoSave)
       .then(() => sendResponse({ success: true }))
-      .catch((err) => {
-        console.error('Failed to start recording:', err);
-        cleanupSession();
-        setRecordingState(RECORDING_STATES.INACTIVE);
+      .catch(err => {
+        console.error('[SW] Start failed:', err);
+        cleanupSessionLocal(tabId);
+        persistSessionsToStorage();
         sendResponse({ success: false, error: err.message });
       });
     return true;
   }
 
   if (request.type === MESSAGES.STOP_RECORDING) {
-    stopRecording()
+    const tabId = resolvedTabId;
+    if (!tabId) { sendResponse({ success: false, error: 'tabId required' }); return false; }
+    stopRecording(tabId)
       .then(() => sendResponse({ success: true }))
-      .catch((error) => {
-        console.error('Failed to stop recording:', error);
-        sendResponse({ success: false, error: error.message });
-      });
+      .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
   }
 
   if (request.type === MESSAGES.GET_RECORDING_STATE) {
+    const tabId = resolvedTabId;
+    const sess = tabId ? sessions.get(tabId) : null;
     sendResponse({
-      state: recordingState,
-      autoPauseEnabled,
-      isAutoPaused,
-      tabTitle: recordingTabTitle || '',
+      state: sess?.state || RECORDING_STATES.INACTIVE,
+      autoPauseEnabled: sess?.autoPause ?? true,
+      isAutoPaused: sess?.isAutoPaused ?? false,
+      tabTitle: sess?.tabTitle || '',
+      startTime: sess?.startTime || 0,
+      pausedAt: sess?.pausedAt || 0,
+    });
+    return false;
+  }
+
+  if (request.type === MESSAGES.GET_ALL_SESSIONS) {
+    sendResponse({
+      sessions: [...sessions.entries()].map(([tabId, s]) => ({
+        tabId,
+        state: s.state,
+        tabTitle: s.tabTitle,
+        startTime: s.startTime,
+        pausedAt: s.pausedAt,
+        format: s.format,
+        isAutoPaused: s.isAutoPaused,
+      }))
     });
     return false;
   }
 
   if (request.type === MESSAGES.PAUSE_RECORDING) {
-    isAutoPaused = false;
-    pauseRecording()
+    const tabId = resolvedTabId;
+    if (!tabId) { sendResponse({ success: false, error: 'tabId required' }); return false; }
+    const sess = sessions.get(tabId);
+    if (sess) sess.isAutoPaused = false;
+    pauseRecording(tabId)
       .then(() => sendResponse({ success: true }))
-      .catch((error) => {
-        console.error('Failed to pause:', error);
-        sendResponse({ success: false, error: error.message });
-      });
+      .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
   }
 
   if (request.type === MESSAGES.RESUME_RECORDING) {
-    isAutoPaused = false;
-    resumeRecording()
+    const tabId = resolvedTabId;
+    if (!tabId) { sendResponse({ success: false, error: 'tabId required' }); return false; }
+    const sess = sessions.get(tabId);
+    if (sess) sess.isAutoPaused = false;
+    resumeRecording(tabId)
       .then(() => sendResponse({ success: true }))
-      .catch((error) => {
-        console.error('Failed to resume:', error);
-        sendResponse({ success: false, error: error.message });
-      });
+      .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
   }
 
-  // ── Media monitoring messages from the content script ──
-  if (request.type === MESSAGES.MEDIA_PAUSED) {
-    handleMediaPaused(sender);
-    return false;
-  }
+  if (request.type === MESSAGES.MEDIA_PAUSED) { handleMediaPaused(sender); return false; }
+  if (request.type === MESSAGES.MEDIA_PLAYING) { handleMediaPlaying(sender); return false; }
 
-  if (request.type === MESSAGES.MEDIA_PLAYING) {
-    handleMediaPlaying(sender);
-    return false;
-  }
-
-  if (request.type === 'OFFSCREEN_HEARTBEAT') {
-    sendResponse({ alive: true });
-    return false;
-  }
+  if (request.type === 'OFFSCREEN_HEARTBEAT') { sendResponse({ alive: true }); return false; }
 
   if (request.type === 'SET_AUTO_PAUSE') {
-    autoPauseEnabled = !!request.enabled;
+    const tabId = resolvedTabId;
+    const sess = tabId ? sessions.get(tabId) : null;
+    if (sess) sess.autoPause = !!request.enabled;
     sendResponse({ success: true });
     return false;
   }
 
-  // ── Recovery: spin up offscreen doc and forward ──
   if (request.type === MESSAGES.RECOVER_RECORDING) {
     (async () => {
       try {
         await setupOffscreenDocument();
-        const resp = await chrome.runtime.sendMessage({
-          type: MESSAGES.RECOVER_RECORDING,
-          target: 'offscreen'
-        });
+        const resp = await chrome.runtime.sendMessage({ type: MESSAGES.RECOVER_RECORDING, target: 'offscreen' });
         chrome.action.setBadgeText({ text: '' });
         sendResponse(resp || { success: false, error: 'No response from offscreen' });
       } catch (err) {
-        console.error('[SW] Recovery failed:', err);
         sendResponse({ success: false, error: err.message });
       }
     })();
@@ -263,15 +216,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     (async () => {
       try {
         await setupOffscreenDocument();
-        const resp = await chrome.runtime.sendMessage({
-          type: MESSAGES.CLEAR_RECOVERY,
-          target: 'offscreen'
-        });
+        const resp = await chrome.runtime.sendMessage({ type: MESSAGES.CLEAR_RECOVERY, target: 'offscreen' });
         chrome.action.setBadgeText({ text: '' });
         sendResponse(resp || { success: false, error: 'No response from offscreen' });
         await closeOffscreenDocument();
       } catch (err) {
-        console.error('[SW] Clear recovery failed:', err);
         sendResponse({ success: false, error: err.message });
       }
     })();
@@ -279,84 +228,70 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.type === MESSAGES.DOWNLOAD_RECORDING) {
-    // Capture snapshot of metadata before cleanupSession() can clear it
-    const filename = buildFilename(recordingTabTitle || 'recording', request.extension || 'webm');
-    const duration = recordingSessionStartTime > 0 ? Date.now() - recordingSessionStartTime : 0;
-    const title = recordingTabTitle || 'Recording';
-    const format = request.extension || 'webm';
+    const tabId = Number(request.tabId);
+    const pending = pendingDownloads.get(tabId) || {};
+    pendingDownloads.delete(tabId);
+
+    const { tabTitle, format, autoSave, duration } = pending;
+    const filename = buildFilename(tabTitle || 'recording', request.extension || 'webm');
     const size = request.size || 0;
 
     chrome.downloads.download({
       url: request.url,
       filename,
-      saveAs: !autoSaveEnabled
+      saveAs: !autoSave,
     }, () => {
-      closeOffscreenDocument();
-      addToHistory({ title, filename, format, size, duration, date: Date.now() });
-      recordingTabTitle = '';
-      recordingSessionStartTime = 0;
+      addToHistory({ title: tabTitle || 'Recording', filename, format, size, duration: duration || 0, date: Date.now() });
+      if (sessions.size === 0 && pendingDownloads.size === 0) {
+        closeOffscreenDocument();
+      }
     });
     return false;
   }
-
 });
 
-// ── Media event handlers ──
+// ── Media auto-pause ──
 
 function handleMediaPaused(sender) {
-  if (!autoPauseEnabled) return;
-  if (recordingState !== RECORDING_STATES.RECORDING) return;
-  if (!sender.tab || sender.tab.id !== recordedTabId) return;
-
-  console.log('[SW] Media paused on recorded tab — auto-pausing recording');
-  isAutoPaused = true;
-  pauseRecording().catch((err) => {
-    console.error('[SW] Auto-pause failed:', err);
-    isAutoPaused = false;
-  });
+  const tabId = sender?.tab?.id;
+  const sess = tabId ? sessions.get(tabId) : null;
+  if (!sess || !sess.autoPause || sess.state !== RECORDING_STATES.RECORDING) return;
+  sess.isAutoPaused = true;
+  pauseRecording(tabId).catch(err => { console.error('[SW] Auto-pause failed:', err); sess.isAutoPaused = false; });
 }
 
 function handleMediaPlaying(sender) {
-  if (!autoPauseEnabled) return;
-  if (recordingState !== RECORDING_STATES.PAUSED) return;
-  if (!isAutoPaused) return;
-  if (!sender.tab || sender.tab.id !== recordedTabId) return;
-
-  console.log('[SW] Media resumed on recorded tab — auto-resuming recording');
-  isAutoPaused = false;
-  resumeRecording().catch((err) => {
-    console.error('[SW] Auto-resume failed:', err);
-  });
+  const tabId = sender?.tab?.id;
+  const sess = tabId ? sessions.get(tabId) : null;
+  if (!sess || !sess.autoPause || !sess.isAutoPaused || sess.state !== RECORDING_STATES.PAUSED) return;
+  sess.isAutoPaused = false;
+  resumeRecording(tabId).catch(err => console.error('[SW] Auto-resume failed:', err));
 }
 
 // ── Recording lifecycle ──
 
-async function startRecording(drmBypass, autoPause, audioFormat, autoSave) {
-  const prefs = await chrome.storage.local.get({
-    audioFormat: 'mp3',
-    autoSave: false
-  });
-
+async function startRecording(tabId, drmBypass, autoPause, audioFormat, autoSave) {
+  const prefs = await chrome.storage.local.get({ audioFormat: 'mp3', autoSave: false });
   const format = audioFormat || prefs.audioFormat;
   const saveAuto = (autoSave === undefined) ? prefs.autoSave : !!autoSave;
 
-  setRecordingState(RECORDING_STATES.STARTING);
-  autoPauseEnabled = !!autoPause;
-  autoSaveEnabled = saveAuto;
-  isAutoPaused = false;
+  sessions.set(tabId, {
+    state: RECORDING_STATES.STARTING,
+    tabTitle: '',
+    startTime: 0,
+    format,
+    autoPause: !!autoPause,
+    isAutoPaused: false,
+    pausedAt: 0,
+    autoSave: saveAuto,
+  });
+  setRecordingState(tabId, RECORDING_STATES.STARTING);
 
   try {
-    await closeOffscreenDocument();
     await setupOffscreenDocument();
-
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tabs || tabs.length === 0) throw new Error('No active tab found to capture.');
-    const tab = tabs[0];
-    recordedTabId = tab.id;
-
-    // v3.0: capture tab title for smart filename
-    recordingTabTitle = tab.title || '';
-    recordingSessionStartTime = Date.now();
+    const tab = await chrome.tabs.get(tabId);
+    const sess = sessions.get(tabId);
+    sess.tabTitle = tab.title || '';
 
     let streamId;
     if (drmBypass) {
@@ -369,7 +304,7 @@ async function startRecording(drmBypass, autoPause, audioFormat, autoSave) {
       });
     } else {
       streamId = await new Promise((resolve, reject) => {
-        chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id }, (id) => {
+        chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
           if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
           resolve(id);
         });
@@ -381,164 +316,217 @@ async function startRecording(drmBypass, autoPause, audioFormat, autoSave) {
     const offscreenResp = await chrome.runtime.sendMessage({
       type: MESSAGES.START_RECORDING,
       target: 'offscreen',
+      tabId,
       streamId,
       drmBypass,
-      audioFormat: format
+      audioFormat: format,
     });
 
-    if (!offscreenResp || !offscreenResp.success) {
-      throw new Error((offscreenResp && offscreenResp.error) || 'Offscreen failed to start recording.');
+    if (!offscreenResp?.success) {
+      throw new Error(offscreenResp?.error || 'Offscreen failed to start recording.');
     }
 
-    await injectFloatingUI(tab.id);
-    await injectMediaMonitor(tab.id);
+    await injectFloatingUI(tabId);
+    await injectMediaMonitor(tabId);
 
-    const startTime = Date.now();
-    await chrome.storage.session.set({ recordingStartTime: startTime });
-
-    setRecordingState(RECORDING_STATES.RECORDING);
-    chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: 0.4 }); // fires every ~24s
+    sess.startTime = Date.now();
+    await persistSessionsToStorage();
+    setRecordingState(tabId, RECORDING_STATES.RECORDING);
+    chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: 0.4 });
 
   } catch (err) {
-    cleanupSession();
-    setRecordingState(RECORDING_STATES.INACTIVE);
-    await closeOffscreenDocument();
+    cleanupSessionLocal(tabId);
+    await persistSessionsToStorage();
+    if (sessions.size === 0) await closeOffscreenDocument();
     throw err;
   }
 }
 
-async function stopRecording() {
-  if (recordingState === RECORDING_STATES.INACTIVE) return;
+async function stopRecording(tabId) {
+  const sess = sessions.get(tabId);
+  if (!sess) return;
 
-  chrome.alarms.clear(KEEP_ALIVE_ALARM);
-
-  await removeMediaMonitor();
-  await removeFloatingUI();
-
-  await chrome.runtime.sendMessage({
-    type: MESSAGES.STOP_RECORDING,
-    target: 'offscreen'
+  // Cache metadata for the pending download
+  pendingDownloads.set(tabId, {
+    tabTitle: sess.tabTitle,
+    format: sess.format,
+    autoSave: sess.autoSave,
+    duration: sess.startTime > 0 ? Date.now() - sess.startTime : 0,
   });
 
-  cleanupSession();
-  setRecordingState(RECORDING_STATES.INACTIVE);
+  await removeMediaMonitor(tabId);
+  await removeFloatingUI(tabId);
+
+  await chrome.runtime.sendMessage({ type: MESSAGES.STOP_RECORDING, target: 'offscreen', tabId });
+
+  cleanupSessionLocal(tabId);
+  await persistSessionsToStorage();
+
+  if (sessions.size === 0) chrome.alarms.clear(KEEP_ALIVE_ALARM);
+  updateGlobalBadge();
 }
 
-async function pauseRecording() {
-  if (recordingState !== RECORDING_STATES.RECORDING) throw new Error('Not currently recording.');
+async function pauseRecording(tabId) {
+  const sess = sessions.get(tabId);
+  if (!sess || sess.state !== RECORDING_STATES.RECORDING) throw new Error('Not currently recording.');
 
-  const resp = await chrome.runtime.sendMessage({
-    type: MESSAGES.PAUSE_RECORDING,
-    target: 'offscreen'
-  });
-
+  const resp = await chrome.runtime.sendMessage({ type: MESSAGES.PAUSE_RECORDING, target: 'offscreen', tabId });
   if (resp && !resp.success) throw new Error(resp.error || 'Offscreen failed to pause.');
 
-  pausedAt = Date.now();
-  setRecordingState(RECORDING_STATES.PAUSED);
+  sess.pausedAt = Date.now();
+  setRecordingState(tabId, RECORDING_STATES.PAUSED);
 
-  if (recordedTabId) {
-    chrome.tabs.sendMessage(recordedTabId, { type: MESSAGES.PAUSE_TAB_MEDIA }).catch(() => {});
-  }
+  chrome.tabs.sendMessage(tabId, { type: MESSAGES.PAUSE_TAB_MEDIA }).catch(() => {});
 }
 
-async function resumeRecording() {
-  if (recordingState !== RECORDING_STATES.PAUSED) throw new Error('Not currently paused.');
+async function resumeRecording(tabId) {
+  const sess = sessions.get(tabId);
+  if (!sess || sess.state !== RECORDING_STATES.PAUSED) throw new Error('Not currently paused.');
 
-  const resp = await chrome.runtime.sendMessage({
-    type: MESSAGES.RESUME_RECORDING,
-    target: 'offscreen'
-  });
-
+  const resp = await chrome.runtime.sendMessage({ type: MESSAGES.RESUME_RECORDING, target: 'offscreen', tabId });
   if (resp && !resp.success) throw new Error(resp.error || 'Offscreen failed to resume.');
 
-  // Shift recordingStartTime forward by the paused duration so elapsed time
-  // always equals active (non-paused) recording time.
-  if (pausedAt > 0) {
-    const pauseDuration = Date.now() - pausedAt;
-    const data = await chrome.storage.session.get('recordingStartTime');
-    if (data.recordingStartTime) {
-      await chrome.storage.session.set({
-        recordingStartTime: data.recordingStartTime + pauseDuration
-      });
-    }
-    pausedAt = 0;
+  // Shift startTime forward by the paused duration so elapsed always = active time
+  if (sess.pausedAt > 0) {
+    sess.startTime += Date.now() - sess.pausedAt;
+    sess.pausedAt = 0;
   }
 
-  setRecordingState(RECORDING_STATES.RECORDING);
-
-  if (recordedTabId) {
-    chrome.tabs.sendMessage(recordedTabId, { type: MESSAGES.RESUME_TAB_MEDIA }).catch(() => {});
-  }
+  setRecordingState(tabId, RECORDING_STATES.RECORDING);
+  chrome.tabs.sendMessage(tabId, { type: MESSAGES.RESUME_TAB_MEDIA }).catch(() => {});
 }
 
 // ── Content script injection ──
 
-async function injectMediaMonitor(tabId) {
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      files: ['content/media-monitor.js'],
-    });
-  } catch (err) {
-    console.warn('[SW] Could not inject media monitor:', err.message);
-  }
-}
-
-async function removeMediaMonitor() {
-  if (recordedTabId) {
-    try {
-      await chrome.tabs.sendMessage(recordedTabId, { type: 'CLEANUP_MEDIA_MONITOR' });
-    } catch { /* Tab may be closed */ }
-  }
-}
-
 async function injectFloatingUI(tabId) {
   try {
-    await chrome.scripting.executeScript({
-      target: { tabId, allFrames: false },
-      files: ['content/floating-ui.js']
-    });
-  } catch (err) {
-    console.warn('[SW] Could not inject Floating UI:', err.message);
-  }
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: false }, files: ['content/floating-ui.js'] });
+  } catch (err) { console.warn('[SW] Could not inject Floating UI:', err.message); }
 }
 
-async function removeFloatingUI() {
-  if (recordedTabId) {
-    try {
-      await chrome.tabs.sendMessage(recordedTabId, { type: 'CLEANUP_FLOATING_UI' });
-    } catch { /* Tab may be closed */ }
-  }
+async function removeFloatingUI(tabId) {
+  try { await chrome.tabs.sendMessage(tabId, { type: 'CLEANUP_FLOATING_UI' }); } catch {}
+}
+
+async function injectMediaMonitor(tabId) {
+  try {
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content/media-monitor.js'] });
+  } catch (err) { console.warn('[SW] Could not inject media monitor:', err.message); }
+}
+
+async function removeMediaMonitor(tabId) {
+  try { await chrome.tabs.sendMessage(tabId, { type: 'CLEANUP_MEDIA_MONITOR' }); } catch {}
 }
 
 // ── Offscreen document management ──
 
 async function setupOffscreenDocument() {
-  const existingContexts = await chrome.runtime.getContexts({
-    contextTypes: ['OFFSCREEN_DOCUMENT']
-  });
-  if (existingContexts.length > 0) return;
-
+  const existing = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
+  if (existing.length > 0) return;
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_DOCUMENT_PATH,
     reasons: ['USER_MEDIA'],
-    justification: 'Recording tab audio'
+    justification: 'Recording tab audio',
   });
 }
 
 async function closeOffscreenDocument() {
   try {
-    const existingContexts = await chrome.runtime.getContexts({
-      contextTypes: ['OFFSCREEN_DOCUMENT'],
-    });
-    if (existingContexts.length > 0) await chrome.offscreen.closeDocument();
-  } catch (e) {
-    console.warn('Error closing offscreen document:', e);
-  }
+    const existing = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
+    if (existing.length > 0) await chrome.offscreen.closeDocument();
+  } catch (e) { console.warn('[SW] Error closing offscreen doc:', e); }
 }
 
-// ── History management ──
+// ── State management ──
+
+function cleanupSessionLocal(tabId) {
+  sessions.delete(tabId);
+}
+
+function setRecordingState(tabId, newState) {
+  const sess = sessions.get(tabId);
+  if (sess) sess.state = newState;
+
+  persistSessionsToStorage().catch(() => {});
+  updateGlobalBadge();
+
+  chrome.runtime.sendMessage({
+    type: MESSAGES.RECORDING_STATE,
+    tabId,
+    state: newState,
+    isAutoPaused: sess?.isAutoPaused ?? false,
+    tabTitle: sess?.tabTitle || '',
+    startTime: sess?.startTime || 0,
+  }).catch(() => {});
+
+  chrome.tabs.sendMessage(tabId, {
+    type: MESSAGES.RECORDING_STATE,
+    state: newState,
+    startTime: sess?.startTime || 0,
+  }).catch(() => {});
+
+  const [active] = chrome.tabs?.query ? [] : [];
+  updateContextMenusForState(newState);
+}
+
+function updateGlobalBadge(alarmTick = false) {
+  const active = [...sessions.values()].filter(
+    s => s.state === RECORDING_STATES.RECORDING || s.state === RECORDING_STATES.PAUSED
+  );
+
+  if (active.length === 0) {
+    chrome.action.setBadgeText({ text: '' }).catch(() => {});
+    return;
+  }
+
+  if (active.length > 1) {
+    chrome.action.setBadgeText({ text: String(active.length) }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: '#58a6ff' }).catch(() => {});
+    return;
+  }
+
+  // Single active session
+  const sess = active[0];
+  if (sess.state === RECORDING_STATES.PAUSED) {
+    chrome.action.setBadgeText({ text: '⏸' }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: '#e3b341' }).catch(() => {});
+    return;
+  }
+
+  // Recording — update elapsed timer only on alarm tick or state change
+  if (alarmTick && sess.startTime > 0) {
+    const elapsed = Math.floor((Date.now() - sess.startTime) / 1000);
+    const m = Math.floor(elapsed / 60);
+    const s = elapsed % 60;
+    const text = m >= 10 ? `${m}m` : `${m}:${String(s).padStart(2, '0')}`;
+    chrome.action.setBadgeText({ text }).catch(() => {});
+  } else if (!alarmTick) {
+    chrome.action.setBadgeText({ text: 'REC' }).catch(() => {});
+  }
+  chrome.action.setBadgeBackgroundColor({ color: '#3fb950' }).catch(() => {});
+}
+
+async function persistSessionsToStorage() {
+  const data = {};
+  for (const [tabId, s] of sessions.entries()) {
+    data[tabId] = { state: s.state, tabTitle: s.tabTitle, startTime: s.startTime, format: s.format };
+  }
+  await chrome.storage.session.set({ sessions: data }).catch(() => {});
+}
+
+function updateContextMenusForState(state) {
+  if (!contextMenusReady) return;
+  const inactive = state === RECORDING_STATES.INACTIVE;
+  const recording = state === RECORDING_STATES.RECORDING;
+  const paused = state === RECORDING_STATES.PAUSED;
+  const noop = () => { chrome.runtime.lastError; };
+  chrome.contextMenus.update('recorder-start', { visible: inactive }, noop);
+  chrome.contextMenus.update('recorder-stop', { visible: recording || paused }, noop);
+  chrome.contextMenus.update('recorder-pause', { visible: recording }, noop);
+  chrome.contextMenus.update('recorder-resume', { visible: paused }, noop);
+}
+
+// ── History ──
 
 async function addToHistory(entry) {
   try {
@@ -547,67 +535,5 @@ async function addToHistory(entry) {
     history.unshift(entry);
     history.splice(HISTORY_CONFIG.MAX_ITEMS);
     await chrome.storage.local.set({ [HISTORY_CONFIG.STORAGE_KEY]: history });
-  } catch (err) {
-    console.warn('[SW] Could not save to history:', err);
-  }
-}
-
-// ── State management ──
-
-function cleanupSession() {
-  recordedTabId = null;
-  isAutoPaused = false;
-  pausedAt = 0;
-}
-
-function setRecordingState(newState) {
-  recordingState = newState;
-
-  chrome.storage.session.set({ recordingState: newState, recordedTabId }).catch(() => {});
-
-  // Badge: live timer when recording (alarm updates it), pause indicator, clear when done
-  if (newState === RECORDING_STATES.RECORDING) {
-    chrome.action.setBadgeText({ text: 'REC' }).catch(() => {});
-    chrome.action.setBadgeBackgroundColor({ color: '#3fb950' }).catch(() => {});
-  } else if (newState === RECORDING_STATES.PAUSED) {
-    chrome.action.setBadgeText({ text: '⏸' }).catch(() => {});
-    chrome.action.setBadgeBackgroundColor({ color: '#e3b341' }).catch(() => {});
-  } else if (newState === RECORDING_STATES.INACTIVE) {
-    chrome.action.setBadgeText({ text: '' }).catch(() => {});
-  }
-
-  // Broadcast to Runtime (Popup/Options)
-  chrome.runtime.sendMessage({
-    type: MESSAGES.RECORDING_STATE,
-    state: newState,
-    isAutoPaused,
-    tabTitle: recordingTabTitle || '',
-  }).catch(() => {});
-
-  // Broadcast to Tab (Floating UI)
-  if (recordedTabId) {
-    chrome.storage.session.get(['recordingStartTime'], (result) => {
-      chrome.tabs.sendMessage(recordedTabId, {
-        type: MESSAGES.RECORDING_STATE,
-        state: newState,
-        startTime: result.recordingStartTime
-      }).catch(() => {});
-    });
-  }
-
-  updateContextMenus(newState);
-}
-
-function updateContextMenus(state) {
-  if (!contextMenusReady) return;
-
-  const isInactive = state === RECORDING_STATES.INACTIVE;
-  const isRecording = state === RECORDING_STATES.RECORDING;
-  const isPaused = state === RECORDING_STATES.PAUSED;
-
-  const noop = () => { if (chrome.runtime.lastError) { /* swallow */ } };
-  chrome.contextMenus.update(MENU_START, { visible: isInactive }, noop);
-  chrome.contextMenus.update(MENU_STOP, { visible: isRecording || isPaused }, noop);
-  chrome.contextMenus.update(MENU_PAUSE, { visible: isRecording }, noop);
-  chrome.contextMenus.update(MENU_RESUME, { visible: isPaused }, noop);
+  } catch (err) { console.warn('[SW] Could not save to history:', err); }
 }

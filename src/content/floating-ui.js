@@ -293,13 +293,7 @@ import { RECORDING_STATES } from '../shared/constants.js';
 
   chrome.runtime.sendMessage({ type: MESSAGES.GET_RECORDING_STATE }, (resp) => {
     if (resp && resp.state !== RECORDING_STATES.INACTIVE) {
-      try {
-        chrome.storage.session.get(['recordingStartTime'], (result) => {
-          syncState(resp.state, { startTime: result?.recordingStartTime || 0 });
-        });
-      } catch {
-        syncState(resp.state, { startTime: 0 });
-      }
+      syncState(resp.state, { startTime: resp.startTime || 0 });
     }
   });
 
