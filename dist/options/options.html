@@ -1,74 +1,109 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Audio Recorder Settings</title>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Audio Tab Recorder Settings</title>
   <script type="module" crossorigin src="/options/options.js"></script>
-  <link rel="modulepreload" crossorigin href="/modulepreload-polyfill.js">
+  <link rel="modulepreload" crossorigin href="/constants.js">
   <link rel="stylesheet" crossorigin href="/options.css">
 </head>
 <body>
-    <div class="settings-container">
-        <header>
-            <div class="logo-container">
-                <div class="recording-dot"></div>
-                <h1>Recorder Pro Settings</h1>
+  <div class="settings-container">
+
+    <header>
+      <div class="logo-container">
+        <div class="recording-dot"></div>
+        <h1>Audio Tab Recorder</h1>
+      </div>
+      <p class="subtitle">Recording preferences</p>
+    </header>
+
+    <main>
+
+      <!-- Output Format -->
+      <section class="settings-group">
+        <h2>Output Format</h2>
+        <div class="format-cards" id="formatCards">
+          <label class="format-card">
+            <input type="radio" name="format" value="mp3" checked>
+            <div class="format-card-inner">
+              <div class="format-name">MP3</div>
+              <div class="format-desc">Compressed · 128 kbps<br>Good balance of size and quality</div>
             </div>
-            <p class="subtitle">Configure your default recording preferences.</p>
-        </header>
+          </label>
+          <label class="format-card">
+            <input type="radio" name="format" value="wav">
+            <div class="format-card-inner">
+              <div class="format-name">WAV</div>
+              <div class="format-desc">Lossless · PCM 16-bit<br>Largest files, best quality</div>
+            </div>
+          </label>
+          <label class="format-card">
+            <input type="radio" name="format" value="webm">
+            <div class="format-card-inner">
+              <div class="format-name">WebM</div>
+              <div class="format-desc">Compressed · Opus<br>Smallest files, good quality</div>
+            </div>
+          </label>
+        </div>
+      </section>
 
-        <main>
-            <section class="settings-group">
-                <h2>Format Configuration</h2>
-                <div class="setting-item">
-                    <div class="setting-info">
-                        <h3>Output Format</h3>
-                        <p>Select the default audio file format produced by the engine. WAV is lossless natively chunked audio but creates larger files. WebM is highly compressed.</p>
-                    </div>
-                    <div class="setting-control">
-                        <select id="audioFormatSelect" class="styled-select">
-                            <option value="wav">WAV (Lossless)</option>
-                            <option value="webm">WebM (Compressed)</option>
-                        </select>
-                    </div>
-                </div>
-            </section>
+      <!-- Recording Behavior -->
+      <section class="settings-group">
+        <h2>Recording Behavior</h2>
 
-            <section class="settings-group">
-                <h2>Advanced Behaviors</h2>
-                <div class="setting-item">
-                    <div class="setting-info">
-                        <h3>DRM Bypass (Desktop Capture)</h3>
-                        <p>If enabled, forces a standard desktop screen-recording prompt instead of tab-level recording. This routes audio through the desktop channel to bypass browser-level DRM blocks (like Netflix/Spotify restrictions), but requires manual selection.</p>
-                    </div>
-                    <div class="setting-control">
-                        <label class="toggle-switch">
-                            <input type="checkbox" id="drmBypassToggle">
-                            <span class="slider"></span>
-                        </label>
-                    </div>
-                </div>
-                <div class="setting-item">
-                    <div class="setting-info">
-                        <h3>Auto-Save (Skip Save As Dialog)</h3>
-                        <p>If enabled, recordings will be saved instantly to your default Downloads folder when you hit Stop. This is recommended for long-duration recordings to avoid waiting for user interaction.</p>
-                    </div>
-                    <div class="setting-control">
-                        <label class="toggle-switch">
-                            <input type="checkbox" id="autoSaveToggle">
-                            <span class="slider"></span>
-                        </label>
-                    </div>
-                </div>
-            </section>
-        </main>
-        
-        <footer>
-            <div id="statusMessage" class="status-msg hidden">Settings saved!</div>
-            <button id="saveBtn" class="primary-btn">Save Preferences</button>
-        </footer>
-    </div>
+        <div class="setting-item">
+          <div class="setting-info">
+            <h3>DRM Bypass</h3>
+            <p>Use desktop screen capture instead of tab capture. Bypasses browser-level DRM (Netflix, Spotify) but requires manual source selection.</p>
+          </div>
+          <div class="setting-control">
+            <label class="toggle-switch">
+              <input type="checkbox" id="drmBypassToggle">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-item">
+          <div class="setting-info">
+            <h3>Auto-Save</h3>
+            <p>Skip the Save As dialog and send recordings directly to your Downloads folder when you stop recording.</p>
+          </div>
+          <div class="setting-control">
+            <label class="toggle-switch">
+              <input type="checkbox" id="autoSaveToggle">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- History -->
+      <section class="settings-group">
+        <h2>Recording History</h2>
+        <div class="setting-item">
+          <div class="setting-info">
+            <h3>Clear History</h3>
+            <p>Remove all entries from the recent recordings list shown in the extension popup. This does not delete any audio files.</p>
+          </div>
+          <div class="setting-control">
+            <button id="clearHistoryBtn" class="danger-btn">Clear History</button>
+          </div>
+        </div>
+      </section>
+
+    </main>
+
+    <footer>
+      <div id="statusMessage" class="status-msg hidden">Settings saved!</div>
+      <div class="footer-right">
+        <span class="version-label">Audio Tab Recorder v2</span>
+        <button id="saveBtn" class="primary-btn">Save Preferences</button>
+      </div>
+    </footer>
+
+  </div>
 </body>
 </html>

@@ -1,64 +1,102 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Audio Recorder</title>
-    <link rel="stylesheet" href="./popup.css">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Audio Tab Recorder</title>
+  <link rel="stylesheet" href="./popup.css">
 </head>
 <body>
-    <div class="app-container">
-        <div id="recoveryBanner" class="recovery-banner hidden">
-            <div class="banner-content">
-                <p>⚠️ Unsaved recording found!</p>
-                <div class="banner-actions">
-                    <button id="recoverBtn" class="banner-btn primary">Recover</button>
-                    <button id="dismissRecoveryBtn" class="banner-btn secondary">Discard</button>
-                </div>
-            </div>
+  <div class="app">
+
+    <!-- Recovery Banner -->
+    <div id="recoveryBanner" class="recovery-banner hidden">
+      <div class="recovery-content">
+        <div class="recovery-text">
+          <div class="recovery-title">Unsaved recording</div>
+          <div class="recovery-sub">Found from a previous session</div>
         </div>
-        <header>
-            <div class="logo-container">
-                <div class="recording-dot" id="recordingDot"></div>
-                <h1>Recorder Pro</h1>
-            </div>
-            <div class="timer" id="timeDisplay">00:00:00</div>
-        </header>
-
-        <main>
-            <div class="visualizer-container">
-                <!-- Eye-candy Canvas Visualizer -->
-                <canvas id="waveformCanvas"></canvas>
-            </div>
-            
-            <div class="controls">
-                <p id="statusText" class="status-ready">Ready to record</p>
-                <span id="autoPauseBadge" class="auto-pause-badge hidden">⏸ Auto-Paused</span>
-                <div class="btn-row">
-                    <button id="pauseBtn" class="secondary-btn hidden">
-                        <span id="pauseBtnText">Pause</span>
-                    </button>
-                    <button id="recordBtn" class="primary-btn">
-                        <span id="btnText">Start Recording</span>
-                    </button>
-                </div>
-            </div>
-
-            <div class="options">
-                <label class="toggle-switch">
-                    <input type="checkbox" id="autoPauseToggle" checked>
-                    <span class="slider"></span>
-                    <span class="label-text">Auto-pause with video</span>
-                </label>
-            </div>
-        </main>
-        
-        <footer class="popup-footer">
-            <button id="settingsBtn" class="icon-btn" title="Settings">⚙️</button>
-        </footer>
-
-        <p id="errorMsg" class="error-msg hidden"></p>
+        <div class="recovery-actions">
+          <button id="recoverBtn" class="btn-recover">Recover</button>
+          <button id="dismissRecoveryBtn" class="btn-dismiss">Discard</button>
+        </div>
+      </div>
     </div>
-    <script type="module" src="./popup.js"></script>
+
+    <!-- Header -->
+    <header>
+      <div class="brand">
+        <div class="rec-dot" id="recDot"></div>
+        <span class="brand-name">Audio Tab Recorder</span>
+      </div>
+      <div class="timer" id="timeDisplay">00:00:00</div>
+    </header>
+
+    <!-- Visualizer -->
+    <div class="viz">
+      <canvas id="waveformCanvas"></canvas>
+    </div>
+
+    <!-- Status -->
+    <div class="status-area">
+      <div class="status-line">
+        <span class="status-text" id="statusText">Ready to record</span>
+        <span class="badge-auto hidden" id="autoPauseBadge">auto-paused</span>
+      </div>
+      <div class="tab-info hidden" id="tabInfoRow">
+        <span class="tab-title" id="tabTitleText"></span>
+      </div>
+    </div>
+
+    <!-- Format Selector — shown when inactive -->
+    <div class="format-selector" id="formatSelector">
+      <button class="fmt-pill" data-format="mp3">MP3</button>
+      <button class="fmt-pill" data-format="wav">WAV</button>
+      <button class="fmt-pill" data-format="webm">WebM</button>
+    </div>
+
+    <!-- Recording Info — shown when active -->
+    <div class="recording-info hidden" id="recordingInfo">
+      <span class="info-chip" id="infoFormat">MP3</span>
+      <span class="info-sep">·</span>
+      <span class="info-size" id="infoSize">0 B</span>
+    </div>
+
+    <!-- Controls -->
+    <div class="controls">
+      <button id="pauseBtn" class="btn btn-pause hidden"></button>
+      <button id="recordBtn" class="btn btn-primary">Start Recording</button>
+    </div>
+
+    <!-- History -->
+    <div class="history-section">
+      <div class="history-hdr">
+        <span class="history-label">Recent</span>
+        <button id="clearHistoryBtn" class="btn-link hidden">Clear all</button>
+      </div>
+      <div id="historyList" class="history-list">
+        <div class="history-empty">No recordings yet</div>
+      </div>
+    </div>
+
+    <!-- Bottom Bar -->
+    <div class="bottom-bar">
+      <label class="toggle">
+        <input type="checkbox" id="autoPauseToggle" checked>
+        <span class="toggle-track"></span>
+        <span class="toggle-label">Sync video</span>
+      </label>
+      <button id="settingsBtn" class="btn-icon" title="Settings">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+          <path d="M6.5 1L6.1 2.8a5 5 0 00-1.3.7L3 3l-1.5 2.6 1.8 1.5a5 5 0 000 1.5L1.5 10.1 3 12.7l1.8-.5a5 5 0 001.3.7L6.5 15h3l.4-2.1a5 5 0 001.3-.7l1.8.5 1.5-2.6-1.8-1.5a5 5 0 000-1.5l1.8-1.5L13 3.5l-1.8.5a5 5 0 00-1.3-.7L9.5 1h-3zM8 5.5a2.5 2.5 0 110 5 2.5 2.5 0 010-5z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+        </svg>
+      </button>
+    </div>
+
+    <!-- Error -->
+    <p id="errorMsg" class="error-msg hidden"></p>
+
+  </div>
+  <script type="module" src="./popup.js"></script>
 </body>
 </html>

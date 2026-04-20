@@ -11,4 +11,7 @@ export const MESSAGES = {
   // Media monitoring (content script ↔ service worker)
   MEDIA_PAUSED: 'MEDIA_PAUSED',
   MEDIA_PLAYING: 'MEDIA_PLAYING',
+  // Media sync (service worker → content script)
+  PAUSE_TAB_MEDIA: 'PAUSE_TAB_MEDIA',
+  RESUME_TAB_MEDIA: 'RESUME_TAB_MEDIA',
 };

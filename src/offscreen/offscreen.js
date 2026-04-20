@@ -3,12 +3,14 @@ import { getMediaStream } from '../audio/StreamManager.js';
 import { AudioSplitter } from '../audio/AudioSplitter.js';
 import { RecorderEngine } from '../audio/RecorderEngine.js';
 import { WavEncoder, createWavHeader } from '../audio/WavEncoder.js';
+import { Mp3Encoder } from '../audio/Mp3Encoder.js';
 import { clearChunks, getAllChunks, setMetadata, getMetadata, clearMetadata } from '../storage/RecordingStore.js';
 
 let stream = null;
 const splitter = new AudioSplitter();
 const recorder = new RecorderEngine();
 const wavEncoder = new WavEncoder();
+const mp3Encoder = new Mp3Encoder();
 let currentFormat = 'wav';
 
 let keepAlivePort = null;
@@ -42,6 +44,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     try {
       if (currentFormat === 'wav') {
         wavEncoder.pause();
+      } else if (currentFormat === 'mp3') {
+        mp3Encoder.pause();
       } else {
         recorder.pause();
       }
@@ -57,6 +61,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     try {
       if (currentFormat === 'wav') {
         wavEncoder.resume();
+      } else if (currentFormat === 'mp3') {
+        mp3Encoder.resume();
       } else {
         recorder.resume();
       }
@@ -89,7 +95,7 @@ function setupKeepAlive() {
     // If the service worker crashes or updates, port disconnects
     console.warn("Service worker disconnected. Auto-stopping recording.");
     stopHeartbeat();
-    if (recorder.isActive() || wavEncoder.isActive()) {
+    if (recorder.isActive() || wavEncoder.isActive() || mp3Encoder.isActive()) {
       stopRecording();
     }
   });
@@ -140,7 +146,7 @@ function releaseWebLock() {
 }
 
 async function startRecording(streamId, drmBypass, audioFormat = 'wav') {
-  if (recorder.isActive() || wavEncoder.isActive()) {
+  if (recorder.isActive() || wavEncoder.isActive() || mp3Encoder.isActive()) {
     throw new Error('Recording is already in progress.');
   }
 
@@ -181,6 +187,10 @@ async function startRecording(streamId, drmBypass, audioFormat = 'wav') {
     wavEncoder.start(audioContext, sourceNode, (error) => {
       console.error('[Offscreen] WavEncoder error:', error);
     });
+  } else if (currentFormat === 'mp3') {
+    mp3Encoder.start(audioContext, sourceNode, (error) => {
+      console.error('[Offscreen] Mp3Encoder error:', error);
+    });
   } else {
     recorder.start(recordStream, (error) => {
       console.error('[Offscreen] MediaRecorder error during recording:', error);
@@ -193,7 +203,7 @@ async function startRecording(streamId, drmBypass, audioFormat = 'wav') {
 // We wait a short period and check if the AudioContext is actually dead
 // before triggering a full stop-and-save.
 async function handleTrackEnded() {
-  if (!recorder.isActive() && !wavEncoder.isActive()) return;
+  if (!recorder.isActive() && !wavEncoder.isActive() && !mp3Encoder.isActive()) return;
 
   const audioCtx = splitter.audioContext;
 
@@ -214,7 +224,7 @@ async function handleTrackEnded() {
   // Re-check: if the stream tracks are all truly ended, stop for real
   const allTracksEnded = !stream || stream.getTracks().every(t => t.readyState === 'ended');
 
-  if (allTracksEnded && (recorder.isActive() || wavEncoder.isActive())) {
+  if (allTracksEnded && (recorder.isActive() || wavEncoder.isActive() || mp3Encoder.isActive())) {
     console.warn('[Offscreen] All tracks confirmed ended after grace period — saving recording.');
     await stopRecording();
   } else {
@@ -223,12 +233,14 @@ async function handleTrackEnded() {
 }
 
 async function stopRecording() {
-  if (!recorder.isActive() && !wavEncoder.isActive()) {
+  if (!recorder.isActive() && !wavEncoder.isActive() && !mp3Encoder.isActive()) {
     return;
   }
   
   if (currentFormat === 'wav') {
     await wavEncoder.stop();
+  } else if (currentFormat === 'mp3') {
+    await mp3Encoder.stop();
   } else {
     await recorder.stop();
   }
@@ -248,20 +260,27 @@ async function exportRecording() {
     const headerBlob = createWavHeader(rawBlob.size, 44100, 2, 16);
     blob = new Blob([headerBlob, rawBlob], { type: 'audio/wav' });
     extension = 'wav';
+  } else if (currentFormat === 'mp3') {
+    blob = new Blob(chunks, { type: 'audio/mpeg' });
+    extension = 'mp3';
   } else {
     blob = new Blob(chunks, { type: 'audio/webm' });
     extension = 'webm';
   }
-  
+
+  // Sum chunk sizes for history metadata
+  const totalSize = chunks.reduce((sum, chunk) => sum + (chunk.size || chunk.byteLength || 0), 0);
+
   // Create a blob URL. This is scoped to the extension and accessible by the SW!
   const objectUrl = URL.createObjectURL(blob);
-  
+
   // Send the blob URL to the Service Worker to trigger download
   await chrome.runtime.sendMessage({
     type: MESSAGES.DOWNLOAD_RECORDING,
     target: 'background',
     url: objectUrl,
-    extension: extension
+    extension: extension,
+    size: totalSize
   });
 
   await clearChunks();

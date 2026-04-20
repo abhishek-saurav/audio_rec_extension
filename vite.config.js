@@ -15,7 +15,8 @@ export default defineConfig({
       additionalInputs: [
         'offscreen/offscreen.html',
         'options/options.html',
-        'content/media-monitor.js'
+        'content/media-monitor.js',
+        'content/floating-ui.js'
       ]
     }),
   ],

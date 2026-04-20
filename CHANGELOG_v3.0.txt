@@ -1,0 +1,248 @@
+================================================================================
+  TAPFLOW — v3.0.0 CHANGELOG
+  Complete Redesign + New Features
+  Date: 2026-04-07
+================================================================================
+
+================================================================================
+TABLE OF CONTENTS
+================================================================================
+
+  1. What's New
+  2. UI/UX Redesign
+  3. New Features
+  4. Changes by File
+  5. Removed / Replaced
+
+================================================================================
+1. WHAT'S NEW
+================================================================================
+
+  TapFlow v3.0 is a ground-up redesign of the extension's visual identity and
+  adds three significant new capabilities:
+
+    — Smart Filenames       Tab title → slug + date/time in filename
+    — Live Badge Timer      Elapsed recording time shown in extension icon
+    — Recording History     Last 10 recordings listed in the popup
+
+  The entire UI has been rebuilt with a unified dark design system and a new
+  bar-column visualizer replacing the old sine-wave animation.
+
+================================================================================
+2. UI/UX REDESIGN
+================================================================================
+
+  ── Popup ──────────────────────────────────────────────────────────────────
+
+  BEFORE:
+    Fixed layout, sine-wave canvas, separate "Start Recording" and "Pause"
+    buttons alongside a hidden stop flow, auto-pause toggle in footer,
+    settings gear icon. No format selector. No recording info row.
+
+  AFTER:
+    • Vertical card layout in four distinct sections:
+        1. Header — dot + TapFlow brand + live HH:MM:SS timer
+        2. Visualizer — 24 animated bar columns (green when active,
+           amber when paused, flat gray at idle)
+        3. Controls — status text + tab title, format selector (inactive)
+           or recording info chip + live size estimate (active), then
+           Pause/Stop or Start Recording button
+        4. History — Recent recordings list, max 10 items, "Clear all" link
+      Footer: Sync-with-video toggle + settings gear
+    • Format selector (MP3 / WAV / WebM pills) exposed directly in popup —
+      no need to visit Settings for the most common change
+    • Live file size estimate shown while recording (based on format bitrate)
+    • Tab title displayed in status area while recording
+    • Recovery banner redesigned to match new surface/border language
+
+  ── Options Page ──────────────────────────────────────────────────────────
+
+  BEFORE:
+    Card with old "Recorder Pro Settings" heading, Google Fonts dependency,
+    dropdown for format, toggles for DRM and Auto-Save.
+
+  AFTER:
+    • Title updated: "TapFlow Settings"
+    • Removed Google Fonts external dependency (system fonts)
+    • Output Format section: three card buttons (MP3 / WAV / WebM)
+      replacing the dropdown — consistent with popup pill design
+    • Recording Behavior section: DRM Bypass + Auto-Save toggles (unchanged)
+    • New "Recording History" section with "Clear History" button
+    • Footer shows "TapFlow v3.0" version label
+    • Full CSS rewrite with unified dark design system (#0d1117 / #161b22 /
+      #30363d) matching the popup
+
+  ── Floating UI ──────────────────────────────────────────────────────────
+
+  BEFORE:
+    Rounded card (18px border-radius) with indicator section separated by
+    a border, then pause and stop buttons.
+
+  AFTER:
+    • Full pill shape (border-radius: 999px) — thinner, more minimal
+    • Dot color reflects state: green+pulse for recording, amber+pulse for
+      paused, red at rest
+    • Glass background: rgba(13, 17, 23, 0.88) + blur(20px) saturate(180%)
+    • Separator line replaced by a slim 1px divider between timer and buttons
+    • Pause button shows ⏸ / ▶ (text symbols, no emoji)
+    • Fade-in / fade-out animation preserved
+
+================================================================================
+3. NEW FEATURES
+================================================================================
+
+  ── Smart Filenames ──────────────────────────────────────────────────────
+
+  Problem: Recordings were saved as `recording_1712500000000.mp3`.
+
+  Solution: When a recording starts, the service worker reads the active
+  tab's title, slugifies it (lowercase, spaces → dashes, max 50 chars), and
+  builds the filename as:
+
+    {slug}_{yyyy-mm-dd}_{hh-mm}.{format}
+
+  Examples:
+    youtube-lo-fi-hip-hop-radio_2026-04-07_14-32.mp3
+    google-meet-weekly-sync_2026-04-07_09-15.wav
+    recording_2026-04-07_22-00.webm   (fallback when title is empty)
+
+  Key detail: the filename is captured at recording start (not at save time)
+  so it reflects what the user was recording, even if the tab title changes
+  before they hit Stop.
+
+  ── Live Badge Timer ─────────────────────────────────────────────────────
+
+  Problem: No indication in the browser toolbar that a recording is running.
+
+  Solution:
+    • On recording start: badge shows "REC" (green background #3fb950)
+    • Every second while popup is open: badge updates to "M:SS" elapsed time
+      e.g. "0:23", "1:47", "10m", "99m"
+    • Every ~30s via the keep-alive alarm when popup is closed: same update
+    • On pause: badge shows "⏸" (amber background #e3b341)
+    • On stop / inactive: badge cleared
+
+  Badge text format:
+    0:00 – 9:59   →  "M:SS"   (4 chars, e.g. "3:42")
+    10:00+        →  "Nm"     (e.g. "10m", "47m")
+
+  ── Recording History ────────────────────────────────────────────────────
+
+  Problem: After closing the popup, there was no way to know what recordings
+  had been made or when.
+
+  Solution: After every successful download, the service worker appends an
+  entry to `chrome.storage.local['tapflow_history']`:
+
+    {
+      title:    "YouTube Lo-Fi Radio",    // tab title at recording start
+      filename: "youtube-lo-fi_...",      // full filename used for download
+      format:   "mp3",
+      size:     1234567,                  // actual blob size in bytes
+      duration: 183000,                  // ms of active (non-paused) time
+      date:     1712500000000            // timestamp
+    }
+
+  History is capped at 10 entries (FIFO). Items render in the popup as:
+
+    [MP3]  YouTube Lo-Fi Radio
+           3m 3s · 1.2 MB · Apr 7 2:32 PM
+
+  Clearing history: available from either the popup ("Clear all" link) or
+  the Settings page ("Clear History" button).
+
+================================================================================
+4. CHANGES BY FILE
+================================================================================
+
+  src/manifest.json
+    • Version bumped: 2.0.0 → 3.0.0
+
+  src/shared/constants.js
+    • Added HISTORY_CONFIG = { STORAGE_KEY: 'tapflow_history', MAX_ITEMS: 10 }
+
+  src/shared/utils.js
+    • Added slugify(str) — URL-safe slug, max 50 chars
+    • Added buildFilename(tabTitle, format) — smart filename generator
+    • Added formatFileSize(bytes) — "1.2 MB" / "840 KB" / "512 B"
+
+  src/background/service-worker.js
+    • Import: added HISTORY_CONFIG, buildFilename
+    • New variables: recordingTabTitle, recordingSessionStartTime
+    • startRecording(): captures tab.title and session start timestamp
+    • DOWNLOAD_RECORDING handler: uses buildFilename(), calls addToHistory()
+    • addToHistory(): manages chrome.storage.local history array
+    • setRecordingState(): badge reflects RECORDING (green REC), PAUSED
+      (amber ⏸), INACTIVE (cleared); no longer clears badge on RECORDING
+    • Keep-alive alarm handler: updates badge with elapsed time every ~30s
+    • GET_RECORDING_STATE response: now includes tabTitle field
+    • RECORDING_STATE broadcast: now includes tabTitle field
+
+  src/offscreen/offscreen.js
+    • exportRecording(): sums chunk sizes, passes size in DOWNLOAD_RECORDING
+      message for accurate history metadata
+
+  src/popup/popup.html
+    • Complete rewrite: new vertical card layout using popup.css class system
+    • Elements added: format selector (#formatSelector .fmt-pill), recording
+      info row (#recordingInfo, #infoFormat, #infoSize), tab title row
+      (#tabInfoRow, #tabTitleText), history section (#historyList,
+      #clearHistoryBtn)
+    • Element ID changes: recordingDot → recDot, recordBtn unchanged,
+      pauseBtn unchanged
+
+  src/popup/popup.css
+    • Added history section styles: .history-section, .history-hdr,
+      .history-label, .btn-link, .history-list, .history-empty,
+      .history-item, .history-item-icon, .history-item-info,
+      .history-item-name, .history-item-meta
+
+  src/popup/popup.js
+    • Complete rewrite
+    • New: drawVisualizer() — 24 bar-column renderer with roundRect support
+    • New: renderHistory() — reads and renders tapflow_history from storage
+    • New: updateBadge(elapsed) — updates extension icon badge from timer
+    • New: estimateSize(elapsed) — bytes per second × elapsed per format
+    • New: setupFormatSelector() — wires format pill buttons, syncs with
+      chrome.storage.local
+    • Timer: now calls updateBadge() and estimateSize() every second
+    • updateUI(): handles format selector ↔ recording info row swap,
+      tab title display, new button text/class patterns
+    • Recovery handlers moved inside DOMContentLoaded (fixed existing bug)
+    • Message listener: picks up tabTitle from RECORDING_STATE broadcasts
+
+  src/options/options.html
+    • Complete rewrite: TapFlow branding, removed Google Fonts, format cards
+      (radio inputs) replacing dropdown, new History section with clear btn,
+      version label in footer
+
+  src/options/options.css
+    • Complete rewrite: unified dark design system, format-card grid,
+      danger-btn for clear history, footer-right flex layout
+
+  src/options/options.js
+    • Now uses ES module import for HISTORY_CONFIG
+    • saveOptions(): reads radio input instead of select element
+    • restoreOptions(): sets radio checked state instead of select value
+    • clearHistoryBtn handler added
+
+  src/content/floating-ui.js
+    • Complete rewrite: pill shape (border-radius: 999px)
+    • Dark glass design: rgba(13,17,23,0.88) + blur(20px)
+    • Dot uses pulse animation for recording (green) and paused (amber)
+    • Pause button shows text symbols (⏸ / ▶) instead of emoji
+    • All existing behavior preserved: dragging, media sync, state sync,
+      cleanup, Shadow DOM isolation
+
+================================================================================
+5. REMOVED / REPLACED
+================================================================================
+
+  • Sine-wave canvas visualizer → replaced with 24-bar column renderer
+  • `recording_${timestamp}.${ext}` filename format → smart slug filenames
+  • Static red badge "!" on SW restart → preserved; live badge timer added
+  • Google Fonts import in options.html → system fonts
+  • `audioFormatSelect` dropdown in options → format card radio buttons
+  • Old recovery handlers outside DOMContentLoaded in popup.js → fixed
+
+================================================================================

@@ -1,5 +1,5 @@
 {
-  "name": "chrome_audio_recorder",
+  "name": "audio-tab-recorder",
   "version": "1.0.0",
   "main": "background.js",
   "scripts": {
@@ -15,6 +15,7 @@
     "vite-plugin-web-extension": "^4.5.0"
   },
   "dependencies": {
+    "@breezystack/lamejs": "^1.2.7",
     "idb": "^8.0.3"
   }
 }

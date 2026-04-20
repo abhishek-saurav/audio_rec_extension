@@ -1,0 +1,318 @@
+================================================================================
+  TAPFLOW — v2.0.0 CHANGELOG & REFERENCE
+  Previously: "Chrome Audio Recorder"
+  Date: 2026-04-02
+================================================================================
+
+NEW NAME: TapFlow
+  Tagline: "Capture every sound. Control every moment."
+
+  Rationale: "TapFlow" captures two ideas — a single tap to start recording,
+  and the flow of audio being captured. Short, memorable, brandable.
+
+================================================================================
+TABLE OF CONTENTS
+================================================================================
+
+  1. Extension Overview
+  2. Architecture Summary
+  3. Changes Made (Phase-by-Phase)
+  4. Files Modified
+  5. Known Behaviors & Edge Cases
+  6. Build & Load Instructions
+
+================================================================================
+1. EXTENSION OVERVIEW
+================================================================================
+
+  TapFlow is a Manifest V3 Chrome extension that records audio from browser
+  tabs. It supports three output formats (MP3, WAV, WebM), provides an
+  in-page floating controller, and includes crash recovery via IndexedDB
+  chunk persistence.
+
+  Key capabilities:
+    - Tab audio capture (tabCapture API) or full desktop capture (DRM bypass)
+    - Real-time encoding to MP3 (lamejs), WAV (raw PCM), or WebM (MediaRecorder)
+    - Floating UI overlay on the recorded tab with pause/resume/stop controls
+    - Auto-pause: recording pauses when page video pauses, resumes when it plays
+    - Media sync: pausing the recording also pauses videos on the page
+    - Crash recovery: orphaned audio chunks can be recovered after SW/tab crash
+    - Context menu integration for quick access
+    - Edge browser compatibility
+
+================================================================================
+2. ARCHITECTURE SUMMARY
+================================================================================
+
+  Five execution contexts communicate via chrome.runtime message passing:
+
+  ┌─────────────┐     ┌──────────────────┐     ┌──────────────────┐
+  │   Popup      │────▶│  Service Worker   │────▶│ Offscreen Doc    │
+  │  (popup.js)  │◀────│ (service-worker)  │◀────│ (offscreen.js)   │
+  └─────────────┘     └──────────────────┘     └──────────────────┘
+                              │   ▲
+                       ┌──────▼───┴──────┐
+                       │  Content Scripts  │
+                       │  - floating-ui.js │
+                       │  - media-monitor  │
+                       └──────────────────┘
+
+  Service Worker: Orchestrator. Manages recording lifecycle, routes messages,
+    injects content scripts, handles downloads, manages context menus.
+
+  Popup: User-facing controls. Start/stop/pause, auto-pause toggle, recovery
+    banner, waveform visualizer, timer display, settings link.
+
+  Offscreen Document: Audio engine. Captures media stream, runs encoder
+    (WAV/MP3/WebM), persists chunks to IndexedDB, exports to blob URL.
+
+  Floating UI: Content script injected into the recorded tab. Shadow DOM
+    overlay with pause/resume/stop buttons, live timer, draggable position.
+    Also handles media sync (pausing/resuming page videos).
+
+  Media Monitor: Content script for auto-pause. Watches video/audio elements
+    for pause/play events and notifies the service worker.
+
+  Storage:
+    - chrome.storage.session: recordingState, recordedTabId, recordingStartTime
+    - chrome.storage.local: user preferences (audioFormat, drmBypass, autoSave)
+    - IndexedDB (AudioRecordingDB v4): audio chunks + recording metadata
+
+================================================================================
+3. CHANGES MADE (Phase-by-Phase)
+================================================================================
+
+──────────────────────────────────────────────────────────────────────────────
+PHASE 1: Fix Recover/Discard Buttons (Critical Bug Fix)
+──────────────────────────────────────────────────────────────────────────────
+
+  ROOT CAUSE:
+    The popup sent RECOVER_RECORDING and CLEAR_RECOVERY messages with
+    `target: 'offscreen'`. Two problems:
+      1. The service worker's message router silently drops any message
+         where target !== 'background' (line 150 guard clause).
+      2. The offscreen document doesn't exist during recovery — it was
+         already closed or killed when the recording crashed.
+    Result: messages went into the void, buttons appeared dead.
+
+  FIX APPLIED:
+
+    src/popup/popup.js:
+      - Changed RECOVER_RECORDING target from 'offscreen' to 'background'
+      - Changed CLEAR_RECOVERY target from 'offscreen' to 'background'
+
+    src/background/service-worker.js:
+      - Added RECOVER_RECORDING handler:
+        1. Calls setupOffscreenDocument() to create the offscreen doc
+        2. Forwards message to offscreen with target: 'offscreen'
+        3. Relays response back to popup
+        4. Clears the '!' badge on success
+      - Added CLEAR_RECOVERY handler:
+        1. Calls setupOffscreenDocument()
+        2. Forwards CLEAR_RECOVERY to offscreen
+        3. Relays response back to popup
+        4. Clears badge, closes offscreen document
+
+  MESSAGE FLOW (after fix):
+    Popup ──RECOVER_RECORDING──▶ Service Worker
+      SW: creates offscreen doc
+      SW ──RECOVER_RECORDING──▶ Offscreen
+      Offscreen: reads chunks from IndexedDB, assembles blob, sends
+        DOWNLOAD_RECORDING back to SW
+      SW: triggers chrome.downloads.download()
+      SW ──response──▶ Popup (banner hides)
+
+──────────────────────────────────────────────────────────────────────────────
+PHASE 2: Media Sync (Pause Video on Recording Pause)
+──────────────────────────────────────────────────────────────────────────────
+
+  FEATURE:
+    When the user pauses the recording (from popup, floating UI, or context
+    menu), all playing videos/audio on the page are automatically paused.
+    When the recording resumes, those same elements are resumed.
+
+  IMPLEMENTATION:
+
+    src/messaging/messages.js:
+      - Added two new message types:
+        PAUSE_TAB_MEDIA: 'PAUSE_TAB_MEDIA'
+        RESUME_TAB_MEDIA: 'RESUME_TAB_MEDIA'
+
+    src/background/service-worker.js:
+      - In pauseRecording(): after setting state to PAUSED, sends
+        PAUSE_TAB_MEDIA to the recorded tab via chrome.tabs.sendMessage
+      - In resumeRecording(): after setting state to RECORDING, sends
+        RESUME_TAB_MEDIA to the recorded tab
+
+    src/content/floating-ui.js:
+      - Added `pausedByUs` Set to track which media elements we paused
+        (so we don't resume elements the user had already paused)
+      - Added pausePageMedia(): queries all video/audio, pauses playing
+        ones, adds them to the Set
+      - Added resumePageMedia(): resumes only elements in the Set, clears it
+      - Extended message listener to handle PAUSE_TAB_MEDIA and
+        RESUME_TAB_MEDIA
+      - Clears pausedByUs in cleanup()
+
+  INTERACTION WITH AUTO-PAUSE:
+    If a user pauses a video (triggering auto-pause), the video is already
+    paused so pausePageMedia() is a no-op for that element. When the user
+    resumes the video (triggering auto-resume), pausedByUs is empty so
+    resumePageMedia() doesn't interfere. This is correct behavior.
+
+    For manual recording pause while video plays: pausePageMedia() pauses
+    the video and tracks it. On resume, resumePageMedia() resumes it.
+
+──────────────────────────────────────────────────────────────────────────────
+PHASE 3: Timer Synchronization Fixes
+──────────────────────────────────────────────────────────────────────────────
+
+  BUG 1 — Popup timer starts at 00:00:00 when opened mid-recording:
+    The popup's startTimer() always set startTime = Date.now(), ignoring
+    the actual recording start time. Opening the popup 5 minutes into a
+    recording showed 00:00:00.
+
+  BUG 2 — Floating UI timer drifts after pause/resume:
+    The timer computed Date.now() - originalStartTime. After a 10-second
+    pause, the timer jumped forward by 10 seconds on resume because
+    startTime was never adjusted.
+
+  FIX APPLIED:
+
+    src/background/service-worker.js:
+      - Added `pausedAt` variable (timestamp when recording was paused)
+      - In pauseRecording(): sets pausedAt = Date.now()
+      - In resumeRecording(): shifts recordingStartTime forward in session
+        storage by the paused duration (Date.now() - pausedAt). This
+        ensures Date.now() - recordingStartTime always equals the active
+        recording duration, excluding paused time.
+      - In cleanupSession(): resets pausedAt = 0
+
+    src/popup/popup.js:
+      - On DOMContentLoaded, after GET_RECORDING_STATE response, if state
+        is RECORDING or PAUSED: fetches recordingStartTime from session
+        storage and computes the correct elapsedBeforePause value
+      - Immediately renders the time display (hrs:mins:secs) so the user
+        doesn't see a 00:00:00 flash before the 1-second interval fires
+      - The existing startTimer()/pauseTimer() logic then works correctly
+        using the pre-seeded elapsedBeforePause as an offset
+
+    Floating UI (no code change needed):
+      - Already receives startTime from RECORDING_STATE broadcasts
+      - The SW now reads the adjusted recordingStartTime from session
+        storage in setRecordingState(), so the floating UI automatically
+        gets the correct value
+
+──────────────────────────────────────────────────────────────────────────────
+PHASE 4: Integration Audit
+──────────────────────────────────────────────────────────────────────────────
+
+  Full code audit performed across all source files. Findings:
+
+    - All message flows verified correct (target routing, return true for
+      async sendResponse, error handling on all paths)
+    - Recovery flow: offscreen sends DOWNLOAD_RECORDING to SW which
+      triggers download and closes offscreen doc — no double-close
+    - Media monitor correctly inlines constants (no ES module support in
+      executeScript-injected scripts)
+    - Floating UI's new PAUSE_TAB_MEDIA/RESUME_TAB_MEDIA constants are
+      bundled by Vite (verified in build output: 6.75 KB → 7.08 KB)
+    - No remaining bugs found in modified code paths
+
+================================================================================
+4. FILES MODIFIED
+================================================================================
+
+  src/popup/popup.js
+    - Lines 329-331: Changed recovery message target to 'background'
+    - Lines 351-353: Changed clear recovery message target to 'background'
+    - Lines 97-111: Added timer sync from session storage on popup open
+    (Total: ~20 lines added/changed)
+
+  src/background/service-worker.js
+    - Line 53: Added `pausedAt` state variable
+    - Lines 232-269: Added RECOVER_RECORDING and CLEAR_RECOVERY handlers
+    - Line 451: Added pausedAt = Date.now() in pauseRecording()
+    - Lines 452-457: Added PAUSE_TAB_MEDIA send in pauseRecording()
+    - Lines 478-488: Added recordingStartTime adjustment in resumeRecording()
+    - Lines 493-497: Added RESUME_TAB_MEDIA send in resumeRecording()
+    - Line 585: Added pausedAt = 0 in cleanupSession()
+    (Total: ~55 lines added)
+
+  src/content/floating-ui.js
+    - Line 21: Added `pausedByUs` Set
+    - Lines 296-311: Added pausePageMedia() and resumePageMedia() functions
+    - Line 315: Added pausedByUs.clear() in cleanup()
+    - Lines 351-356: Added PAUSE_TAB_MEDIA and RESUME_TAB_MEDIA listeners
+    (Total: ~25 lines added)
+
+  src/messaging/messages.js
+    - Lines 14-15: Added PAUSE_TAB_MEDIA and RESUME_TAB_MEDIA constants
+    (Total: 2 lines added)
+
+  TOTAL: ~100 lines added/changed across 4 files.
+
+================================================================================
+5. KNOWN BEHAVIORS & EDGE CASES
+================================================================================
+
+  1. Auto-pause + media sync interaction:
+     When auto-pause triggers (user pauses a video), pausePageMedia() runs
+     but the video is already paused, so it's a no-op. The pausedByUs Set
+     stays empty. When the user resumes the video, auto-resume fires and
+     resumePageMedia() does nothing (Set is empty). This is correct.
+
+  2. Recovery DOWNLOAD_RECORDING flow:
+     The recovery handler in the SW doesn't close the offscreen doc because
+     the DOWNLOAD_RECORDING handler already does so in its download callback.
+     For CLEAR_RECOVERY, the SW explicitly closes the offscreen doc after
+     clearing chunks.
+
+  3. Popup timer on open during PAUSED state:
+     elapsedBeforePause is set from session storage. pauseTimer() is then
+     called by updateUI(PAUSED) but is a no-op (timerInterval is null since
+     the timer was never started). The displayed value from the immediate
+     render is correct and stays frozen.
+
+  4. Session storage access from content scripts:
+     Enabled by setAccessLevel('TRUSTED_AND_UNTRUSTED_CONTEXTS') in the
+     SW startup IIFE. This allows the floating UI to read recordingStartTime
+     for initial timer sync.
+
+  5. Media monitor uses inline constants:
+     media-monitor.js is injected via chrome.scripting.executeScript which
+     does not support ES module imports. Message type strings are hardcoded
+     as local constants (MSG.MEDIA_PAUSED, MSG.MEDIA_PLAYING).
+
+  6. Edge browser compatibility:
+     Context menus use 'action' context instead of 'tab' on Edge.
+     The offscreen heartbeat (15s) and Web Lock prevent Edge Efficiency
+     Mode from killing the offscreen document.
+
+================================================================================
+6. BUILD & LOAD INSTRUCTIONS
+================================================================================
+
+  Build:
+    npm run build
+
+  Output directory: dist/
+
+  Load in Chrome:
+    1. Open chrome://extensions
+    2. Enable "Developer mode" (top right toggle)
+    3. Click "Load unpacked"
+    4. Select the dist/ folder
+
+  Dev mode (with hot reload):
+    npm run dev
+
+  Dependencies:
+    - vite ^8.0.3 (build tool)
+    - vite-plugin-web-extension ^4.5.0 (MV3 extension bundling)
+    - @breezystack/lamejs ^1.2.7 (MP3 encoding)
+    - idb ^8.0.3 (IndexedDB wrapper)
+
+================================================================================
+  END OF REFERENCE DOCUMENT
+================================================================================

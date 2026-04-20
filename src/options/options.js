@@ -1,34 +1,45 @@
-document.addEventListener('DOMContentLoaded', restoreOptions);
+import { HISTORY_CONFIG } from '../shared/constants.js';
 
-document.getElementById('saveBtn').addEventListener('click', saveOptions);
+document.addEventListener('DOMContentLoaded', () => {
+  restoreOptions();
+
+  document.getElementById('saveBtn').addEventListener('click', saveOptions);
+
+  const clearBtn = document.getElementById('clearHistoryBtn');
+  if (clearBtn) {
+    clearBtn.addEventListener('click', async () => {
+      await chrome.storage.local.remove(HISTORY_CONFIG.STORAGE_KEY);
+      clearBtn.textContent = 'Cleared!';
+      setTimeout(() => { clearBtn.textContent = 'Clear History'; }, 2000);
+    });
+  }
+});
 
 function saveOptions() {
-    const audioFormat = document.getElementById('audioFormatSelect').value;
-    const drmBypass = document.getElementById('drmBypassToggle').checked;
-    const autoSave = document.getElementById('autoSaveToggle').checked;
+  const selectedFormat = document.querySelector('input[name="format"]:checked')?.value || 'mp3';
+  const drmBypass = document.getElementById('drmBypassToggle').checked;
+  const autoSave = document.getElementById('autoSaveToggle').checked;
 
-    chrome.storage.local.set({
-        audioFormat: audioFormat,
-        drmBypass: drmBypass,
-        autoSave: autoSave
-    }, () => {
-        const status = document.getElementById('statusMessage');
-        status.classList.remove('hidden');
-        setTimeout(() => {
-            status.classList.add('hidden');
-        }, 2000);
-    });
+  chrome.storage.local.set({
+    audioFormat: selectedFormat,
+    drmBypass,
+    autoSave
+  }, () => {
+    const status = document.getElementById('statusMessage');
+    status.classList.remove('hidden');
+    setTimeout(() => status.classList.add('hidden'), 2000);
+  });
 }
 
 function restoreOptions() {
-    // defaults
-    chrome.storage.local.get({
-        audioFormat: 'wav',
-        drmBypass: false,
-        autoSave: false
-    }, (items) => {
-        document.getElementById('audioFormatSelect').value = items.audioFormat;
-        document.getElementById('drmBypassToggle').checked = items.drmBypass;
-        document.getElementById('autoSaveToggle').checked = items.autoSave;
-    });
+  chrome.storage.local.get({
+    audioFormat: 'mp3',
+    drmBypass: false,
+    autoSave: false
+  }, (items) => {
+    const radio = document.querySelector(`input[name="format"][value="${items.audioFormat}"]`);
+    if (radio) radio.checked = true;
+    document.getElementById('drmBypassToggle').checked = items.drmBypass;
+    document.getElementById('autoSaveToggle').checked = items.autoSave;
+  });
 }

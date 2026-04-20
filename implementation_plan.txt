@@ -1,0 +1,625 @@
+================================================================================
+  CHROME AUDIO RECORDER v2.0 — IMPLEMENTATION PLAN
+  Generated: 2026-04-02
+================================================================================
+
+TABLE OF CONTENTS
+─────────────────
+  1. Current State Analysis
+  2. Root Cause: Recover/Discard Bug
+  3. Architecture Updates
+  4. Message Passing Strategy
+  5. Step-by-Step Implementation Phases
+  6. Testing Checklist
+
+================================================================================
+1. CURRENT STATE ANALYSIS
+================================================================================
+
+Architecture Overview:
+  - Manifest V3 Chrome extension with 5 contexts:
+    (a) Service Worker  — src/background/service-worker.js (orchestrator)
+    (b) Popup           — src/popup/popup.js (user-facing controls)
+    (c) Offscreen Doc   — src/offscreen/offscreen.js (audio capture/encoding)
+    (d) Floating UI     — src/content/floating-ui.js (content script overlay)
+    (e) Media Monitor   — src/content/media-monitor.js (content script for auto-pause)
+
+  - Audio is captured via tabCapture or desktopCapture, streamed to an offscreen
+    document which encodes to WAV/MP3/WebM, stores chunks in IndexedDB, and
+    exports to a blob URL for download.
+
+  - The Floating UI IS already implemented as a content script (335 lines) with
+    Shadow DOM isolation, dragging, pause/resume/stop buttons, and a live timer.
+    It is injected by the service worker during startRecording() and communicates
+    via chrome.runtime message passing. It works correctly when recording is
+    active.
+
+What Currently Works:
+  - Full recording lifecycle (start, pause, resume, stop, download)
+  - Three audio format encoders (WAV, MP3, WebM)
+  - IndexedDB chunk persistence for crash recovery
+  - Service worker restart detection with badge notification
+  - Floating UI injection, dragging, controls, and live timer
+  - Media monitor for auto-pause/resume on video pause/play
+  - Context menu integration
+  - Options page for format/DRM/auto-save preferences
+
+What Is Broken:
+  - Recover and Discard buttons in the popup do absolutely nothing
+  - No media sync (pausing the recording does NOT pause the page video)
+
+================================================================================
+2. ROOT CAUSE: RECOVER/DISCARD BUG
+================================================================================
+
+THE BUG (Critical):
+  The popup sends RECOVER_RECORDING and CLEAR_RECOVERY messages with
+  `target: 'offscreen'`. However:
+
+  1. The Service Worker's message listener at line 150 of service-worker.js does:
+
+       if (request.target && request.target !== 'background') {
+         return;  // ← SILENTLY DROPS the message
+       }
+
+     Because target is 'offscreen' (not 'background'), the SW ignores it.
+
+  2. The Offscreen Document does NOT exist at this point. Recovery mode is shown
+     when the state is INACTIVE — meaning the offscreen doc was already closed
+     or killed. There is no listener alive to receive the message.
+
+  3. Chrome's sendMessage() returns undefined when no listener handles the
+     message. The popup's code checks `if (resp && resp.success)`, which
+     evaluates to false for undefined, causing the catch block to fire with
+     a vague error — or worse, the promise may silently resolve with no
+     response if the channel closes, making the buttons appear dead.
+
+  RESULT: Both buttons click, send a message into the void, get no response,
+  and the UI never updates. The user sees zero feedback.
+
+THE FIX (Summary):
+  The Service Worker must intercept RECOVER_RECORDING and CLEAR_RECOVERY
+  messages. For recovery, it must:
+    (a) Spin up the offscreen document (so it has access to IndexedDB)
+    (b) Forward the message to the offscreen document
+    (c) Relay the response back to the popup
+  For clear/discard, it can either forward to offscreen or clear IndexedDB
+  directly (offscreen uses the `idb` library; the SW can do the same).
+
+================================================================================
+3. ARCHITECTURE UPDATES
+================================================================================
+
+3A. service-worker.js Changes
+─────────────────────────────
+  [FIX] Add handlers for RECOVER_RECORDING and CLEAR_RECOVERY:
+
+  - RECOVER_RECORDING handler:
+    1. Call setupOffscreenDocument() to ensure the offscreen doc exists
+    2. Forward the message to offscreen: chrome.runtime.sendMessage({
+         type: MESSAGES.RECOVER_RECORDING, target: 'offscreen'
+       })
+    3. Return the offscreen response to the popup via sendResponse()
+    4. After successful recovery + download, close the offscreen document
+
+  - CLEAR_RECOVERY handler:
+    1. Call setupOffscreenDocument() to ensure the offscreen doc exists
+    2. Forward CLEAR_RECOVERY to offscreen
+    3. Return response to popup
+    4. Close offscreen document after clearing
+
+  - Both handlers must use `return true` for async sendResponse.
+
+  [NEW] Add PAUSE_TAB_MEDIA / RESUME_TAB_MEDIA message forwarding:
+    When the recording is paused (manually or auto), send a message to the
+    content script to pause all playing media on the page. When resumed,
+    send a message to resume those same media elements.
+
+  - In pauseRecording(): After setting state to PAUSED, send
+    { type: 'PAUSE_TAB_MEDIA' } to recordedTabId via chrome.tabs.sendMessage
+  - In resumeRecording(): After setting state to RECORDING, send
+    { type: 'RESUME_TAB_MEDIA' } to recordedTabId via chrome.tabs.sendMessage
+
+3B. popup.js Changes
+────────────────────
+  [FIX] Change the target of RECOVER_RECORDING and CLEAR_RECOVERY messages
+  from 'offscreen' to 'background':
+
+    // BEFORE (broken):
+    { type: MESSAGES.RECOVER_RECORDING, target: 'offscreen' }
+
+    // AFTER (fixed):
+    { type: MESSAGES.RECOVER_RECORDING, target: 'background' }
+
+  Same for CLEAR_RECOVERY.
+
+  This is a 2-line fix. The service worker will now receive these messages
+  and handle the offscreen document lifecycle internally.
+
+  [OPTIONAL] Add a brief loading state on the recovery banner while
+  recovering, and clear the '!' badge after successful recovery/discard.
+
+3C. floating-ui.js Changes
+──────────────────────────
+  [NEW] Add media pause/resume integration:
+
+  The floating UI already sends PAUSE_RECORDING and RESUME_RECORDING to the
+  background. The background will handle forwarding the media pause signal
+  to the content script. No changes needed in floating-ui.js for this.
+
+  HOWEVER — the floating UI and the media-sync content script need to
+  coexist. The media-sync logic should be part of a separate handler or
+  integrated into the existing media-monitor.js.
+
+3D. media-monitor.js Changes (or new media-sync logic)
+───────────────────────────────────────────────────────
+  [NEW] Add listener for PAUSE_TAB_MEDIA and RESUME_TAB_MEDIA messages:
+
+  When PAUSE_TAB_MEDIA is received:
+    1. Query all <video> and <audio> elements on the page
+    2. For each element that is currently playing (!paused), call .pause()
+    3. Store references to paused elements in a Set (so we only resume
+       elements WE paused, not ones the user had already paused)
+
+  When RESUME_TAB_MEDIA is received:
+    1. For each element in the "we paused this" Set, call .play()
+    2. Clear the Set
+
+  IMPORTANT DESIGN DECISION:
+    This logic should live in media-monitor.js (already injected when
+    auto-pause is enabled) OR in floating-ui.js (always injected during
+    recording). Recommended: Put it in floating-ui.js since:
+    - Floating UI is always injected during recording
+    - Media monitor is only injected when auto-pause is enabled
+    - The pause-media-on-recording-pause feature should work regardless
+      of the auto-pause toggle
+    - This keeps the feature coupled to the recording controls
+
+  If placed in floating-ui.js, add a message listener:
+    chrome.runtime.onMessage.addListener((request) => {
+      if (request.type === 'PAUSE_TAB_MEDIA')  pausePageMedia();
+      if (request.type === 'RESUME_TAB_MEDIA') resumePageMedia();
+    });
+
+3E. messages.js Changes
+───────────────────────
+  [NEW] Add two new message types:
+    PAUSE_TAB_MEDIA: 'PAUSE_TAB_MEDIA'
+    RESUME_TAB_MEDIA: 'RESUME_TAB_MEDIA'
+
+================================================================================
+4. MESSAGE PASSING STRATEGY
+================================================================================
+
+CURRENT MESSAGE MAP (working correctly):
+─────────────────────────────────────────
+  Popup  ──START_RECORDING──────→  Service Worker ──START_RECORDING──→ Offscreen
+  Popup  ──STOP_RECORDING───────→  Service Worker ──STOP_RECORDING──→  Offscreen
+  Popup  ──PAUSE_RECORDING──────→  Service Worker ──PAUSE_RECORDING─→  Offscreen
+  Popup  ──RESUME_RECORDING─────→  Service Worker ──RESUME_RECORDING→  Offscreen
+  Popup  ──GET_RECORDING_STATE──→  Service Worker (responds directly)
+
+  Service Worker ──RECORDING_STATE────→  Popup (broadcast)
+  Service Worker ──RECORDING_STATE────→  Floating UI (tab message)
+  Service Worker ──CLEANUP_FLOATING_UI─→ Floating UI (tab message)
+  Service Worker ──CLEANUP_MEDIA_MONITOR→ Media Monitor (tab message)
+
+  Floating UI ──PAUSE_RECORDING──→  Service Worker
+  Floating UI ──RESUME_RECORDING─→  Service Worker
+  Floating UI ──STOP_RECORDING───→  Service Worker
+
+  Media Monitor ──MEDIA_PAUSED──→   Service Worker (triggers auto-pause)
+  Media Monitor ──MEDIA_PLAYING─→   Service Worker (triggers auto-resume)
+
+  Offscreen ──DOWNLOAD_RECORDING─→  Service Worker (triggers download)
+
+NEW/FIXED MESSAGE MAP:
+──────────────────────
+  [FIXED] Recovery Flow:
+  Popup ──RECOVER_RECORDING──→  Service Worker
+    Service Worker: setupOffscreenDocument()
+    Service Worker ──RECOVER_RECORDING──→  Offscreen
+    Offscreen: recoverRecording() → exportRecording() → blob URL
+    Offscreen ──DOWNLOAD_RECORDING──→  Service Worker
+    Service Worker: chrome.downloads.download()
+    Service Worker ──response──→  Popup (success/failure)
+    Service Worker: closeOffscreenDocument()
+
+  [FIXED] Discard Flow:
+  Popup ──CLEAR_RECOVERY──→  Service Worker
+    Service Worker: setupOffscreenDocument()
+    Service Worker ──CLEAR_RECOVERY──→  Offscreen
+    Offscreen: clearChunks() + clearMetadata()
+    Service Worker ──response──→  Popup (success/failure)
+    Service Worker: closeOffscreenDocument()
+
+  [NEW] Media Sync Flow:
+  (Any source) ──PAUSE_RECORDING──→  Service Worker
+    Service Worker ──PAUSE_RECORDING──→  Offscreen (pause encoder)
+    Service Worker: setRecordingState(PAUSED)
+    Service Worker ──PAUSE_TAB_MEDIA──→  Floating UI (content script)
+    Floating UI: querySelectorAll('video, audio') → .pause()
+
+  (Any source) ──RESUME_RECORDING──→  Service Worker
+    Service Worker ──RESUME_RECORDING──→  Offscreen (resume encoder)
+    Service Worker: setRecordingState(RECORDING)
+    Service Worker ──RESUME_TAB_MEDIA──→  Floating UI (content script)
+    Floating UI: previously-paused elements → .play()
+
+================================================================================
+5. STEP-BY-STEP IMPLEMENTATION PHASES
+================================================================================
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  PHASE 1: Fix Recover/Discard Buttons (Critical Bug Fix)                     │
+│  Estimated scope: ~40 lines changed across 2 files                           │
+│  Files: service-worker.js, popup.js                                          │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+  Step 1.1 — popup.js: Fix message targets (2-line change)
+  ─────────────────────────────────────────────────────────
+    File: src/popup/popup.js, lines 329-332 and 351-354
+
+    Change RECOVER_RECORDING target from 'offscreen' to 'background':
+      BEFORE: { type: MESSAGES.RECOVER_RECORDING, target: 'offscreen' }
+      AFTER:  { type: MESSAGES.RECOVER_RECORDING, target: 'background' }
+
+    Change CLEAR_RECOVERY target from 'offscreen' to 'background':
+      BEFORE: { type: MESSAGES.CLEAR_RECOVERY, target: 'offscreen' }
+      AFTER:  { type: MESSAGES.CLEAR_RECOVERY, target: 'background' }
+
+  Step 1.2 — service-worker.js: Add recovery message handlers
+  ────────────────────────────────────────────────────────────
+    File: src/background/service-worker.js
+    Location: Inside chrome.runtime.onMessage.addListener(), before the
+    closing of the listener (around line 241), add two new handlers:
+
+    RECOVER_RECORDING handler:
+      async function:
+        1. await setupOffscreenDocument()
+        2. const resp = await chrome.runtime.sendMessage({
+             type: MESSAGES.RECOVER_RECORDING,
+             target: 'offscreen'
+           })
+        3. // Offscreen will send DOWNLOAD_RECORDING separately when export
+           // is ready, triggering the download. We just relay the response.
+        4. sendResponse(resp || { success: false, error: 'No response' })
+        5. // After a short delay, close the offscreen doc (it has served
+           // its purpose). The delay allows the blob URL to be consumed.
+           setTimeout(() => closeOffscreenDocument(), 5000)
+      Must return true (async response).
+
+    CLEAR_RECOVERY handler:
+      async function:
+        1. await setupOffscreenDocument()
+        2. const resp = await chrome.runtime.sendMessage({
+             type: MESSAGES.CLEAR_RECOVERY,
+             target: 'offscreen'
+           })
+        3. sendResponse(resp || { success: false, error: 'No response' })
+        4. await closeOffscreenDocument()
+      Must return true (async response).
+
+  Step 1.3 — service-worker.js: Clear badge on recovery/discard
+  ──────────────────────────────────────────────────────────────
+    After successful recovery or discard, clear the '!' badge:
+      chrome.action.setBadgeText({ text: '' })
+
+  Step 1.4 — Verify IndexedDB accessibility
+  ──────────────────────────────────────────
+    The popup currently calls getChunkCount() (imported from RecordingStore.js)
+    directly. This works because IndexedDB is accessible from the popup context.
+    Verify that RecordingStore.js uses the `idb` library or raw IndexedDB (not
+    offscreen-specific APIs). Current code confirms it uses `idb` — this is
+    fine and will work from any context.
+
+  TESTING PHASE 1:
+    □ Start a recording, force-kill the offscreen doc (close DevTools for
+      offscreen, or wait for SW restart)
+    □ Open popup → recovery banner should appear
+    □ Click "Recover" → file should download
+    □ Click "Discard" → banner should disappear, no download
+    □ Badge '!' should clear after either action
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  PHASE 2: Implement Media Sync (Pause Video on Recording Pause)              │
+│  Estimated scope: ~50 lines across 3 files                                   │
+│  Files: service-worker.js, floating-ui.js, messages.js                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+  Step 2.1 — messages.js: Add new message types
+  ──────────────────────────────────────────────
+    File: src/messaging/messages.js
+
+    Add to the MESSAGES object:
+      PAUSE_TAB_MEDIA: 'PAUSE_TAB_MEDIA',
+      RESUME_TAB_MEDIA: 'RESUME_TAB_MEDIA',
+
+  Step 2.2 — floating-ui.js: Add media pause/resume capability
+  ─────────────────────────────────────────────────────────────
+    File: src/content/floating-ui.js
+
+    Add inside the IIFE, near the top (after variable declarations):
+      let pausedByUs = new Set();  // Track elements we paused
+
+    Add two functions:
+      function pausePageMedia() {
+        pausedByUs.clear();
+        document.querySelectorAll('video, audio').forEach(el => {
+          if (!el.paused) {
+            el.pause();
+            pausedByUs.add(el);
+          }
+        });
+      }
+
+      function resumePageMedia() {
+        pausedByUs.forEach(el => {
+          el.play().catch(() => {});  // play() returns a promise
+        });
+        pausedByUs.clear();
+      }
+
+    Extend the existing chrome.runtime.onMessage listener (line 325) to
+    also handle these messages:
+      if (request.type === 'PAUSE_TAB_MEDIA')  pausePageMedia();
+      if (request.type === 'RESUME_TAB_MEDIA') resumePageMedia();
+
+    Also clear pausedByUs in the cleanup() function.
+
+  Step 2.3 — service-worker.js: Send media sync messages
+  ───────────────────────────────────────────────────────
+    File: src/background/service-worker.js
+
+    In pauseRecording() (around line 411, after setRecordingState(PAUSED)):
+      if (recordedTabId) {
+        chrome.tabs.sendMessage(recordedTabId, {
+          type: 'PAUSE_TAB_MEDIA'
+        }).catch(() => {});
+      }
+
+    In resumeRecording() (around line 430, after setRecordingState(RECORDING)):
+      if (recordedTabId) {
+        chrome.tabs.sendMessage(recordedTabId, {
+          type: 'RESUME_TAB_MEDIA'
+        }).catch(() => {});
+      }
+
+  Step 2.4 — Handle auto-pause media sync
+  ────────────────────────────────────────
+    The auto-pause flow (triggered by media-monitor.js detecting video pause)
+    already calls pauseRecording() in the service worker. Since we're adding
+    media sync to pauseRecording(), this means:
+
+    PROBLEM: If the user pauses a video → media monitor fires MEDIA_PAUSED →
+    service worker auto-pauses → pauseRecording() sends PAUSE_TAB_MEDIA →
+    floating-ui tries to pause all videos → but the video is already paused.
+
+    This is FINE — calling .pause() on an already-paused element is a no-op.
+    The element won't be added to pausedByUs (since el.paused is true), so
+    it won't be auto-resumed either. This is correct behavior.
+
+    HOWEVER: When auto-resume triggers (video plays → MEDIA_PLAYING → SW
+    calls resumeRecording() → RESUME_TAB_MEDIA), the pausedByUs set will be
+    empty, so no media will be affected. This is also correct — the user
+    manually resumed the video, so we shouldn't interfere.
+
+    For MANUAL pause via floating UI or popup: The user pauses the recording
+    while video is playing. pausePageMedia() will pause the video and track
+    it. When the user resumes, resumePageMedia() will resume the video. This
+    is the desired behavior.
+
+  TESTING PHASE 2:
+    □ Play a YouTube video, start recording
+    □ Click Pause on floating UI → video should pause
+    □ Click Resume on floating UI → video should resume
+    □ Click Pause on popup → video should pause
+    □ Multiple videos on page → all should pause/resume
+    □ User had one video paused, one playing → only playing one should pause
+    □ Auto-pause (video paused by user) → recording pauses, but no double-pause
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  PHASE 3: State Synchronization Bug Sweep                                    │
+│  Estimated scope: ~30 lines across 3 files                                   │
+│  Files: service-worker.js, popup.js, floating-ui.js                          │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+  Step 3.1 — Fix: Popup timer doesn't sync with actual recording time
+  ────────────────────────────────────────────────────────────────────
+    BUG: When the popup is opened mid-recording, startTimer() sets
+    startTime = Date.now() instead of the actual recording start time.
+    The timer starts from 00:00:00 instead of the elapsed time.
+
+    File: src/popup/popup.js
+
+    In the GET_RECORDING_STATE response handler (line 90-103):
+      After updateUI(response.state), if state is RECORDING, fetch the
+      recordingStartTime from session storage and compute the correct
+      elapsed time:
+
+        if (response.state === RECORDING_STATES.RECORDING) {
+          chrome.storage.session.get(['recordingStartTime'], (result) => {
+            if (result.recordingStartTime) {
+              elapsedBeforePause = 0;
+              startTime = result.recordingStartTime;
+              // Recalculate immediately
+              const elapsed = Math.floor((Date.now() - startTime) / 1000);
+              const hrs = String(Math.floor(elapsed / 3600)).padStart(2, '0');
+              const mins = String(Math.floor((elapsed % 3600) / 60)).padStart(2, '0');
+              const secs = String(elapsed % 60).padStart(2, '0');
+              ui.time.textContent = `${hrs}:${mins}:${secs}`;
+            }
+          });
+        }
+
+    Also need to update startTimer() to NOT reset startTime if it's
+    already set to a meaningful value, OR pass the correct startTime.
+
+  Step 3.2 — Fix: Floating UI timer drifts across pause/resume cycles
+  ────────────────────────────────────────────────────────────────────
+    BUG: floating-ui.js calculates elapsed time as `Date.now() - startTime`.
+    When paused and resumed, the startTime doesn't account for paused
+    duration. The timer jumps forward by the paused duration.
+
+    File: src/content/floating-ui.js
+
+    Option A (simple): Have the service worker send a corrected startTime
+    in the RECORDING_STATE broadcast that accounts for paused duration.
+    In setRecordingState() in service-worker.js, when transitioning from
+    PAUSED to RECORDING, adjust recordingStartTime:
+      newStartTime = Date.now() - elapsedBeforePause
+
+    Option B (recommended): Track pausedAt timestamp and compute elapsed
+    as `(pausedAt || Date.now()) - startTime - totalPausedDuration`.
+    This is more complex but more accurate.
+
+    SIMPLEST FIX: In setRecordingState(), when state changes to RECORDING
+    from PAUSED, update the session storage recordingStartTime to:
+      Date.now() - (pausedAt - originalStartTime)
+    This shifts the start time forward by the paused duration, so the
+    naive `Date.now() - startTime` calculation stays correct.
+
+    Implementation:
+    - service-worker.js: Add a `pausedAt` variable. Set it in
+      pauseRecording() and use it in resumeRecording() to compute the
+      adjusted start time.
+    - Store the adjusted start time in session storage so both the
+      floating UI and popup can read the corrected value.
+
+  Step 3.3 — Fix: Race condition on rapid popup open/close
+  ────────────────────────────────────────────────────────
+    ISSUE: If the popup opens, fires GET_RECORDING_STATE, and closes before
+    the response arrives, chrome.runtime.sendMessage in setRecordingState()
+    will throw "Could not establish connection." This is caught by
+    .catch(() => {}) so it's non-fatal, but worth noting.
+
+    No code change needed — already handled. Just document it.
+
+  Step 3.4 — Fix: Recovery banner shown during active recording edge case
+  ───────────────────────────────────────────────────────────────────────
+    ISSUE: The popup checks getChunkCount() and shows the recovery banner
+    if count > 0 AND state is INACTIVE. But during the STARTING state,
+    chunks from a previous crashed recording might exist while a new
+    recording is being set up. The popup should also exclude STARTING state.
+
+    File: src/popup/popup.js, line 110
+      BEFORE: if (stateResp && stateResp.state === RECORDING_STATES.INACTIVE)
+      AFTER:  if (stateResp && stateResp.state === RECORDING_STATES.INACTIVE
+                && currentState === RECORDING_STATES.INACTIVE)
+
+    Actually, the real fix is simpler — the startRecording() flow in offscreen
+    already calls clearChunks() at the start. So by the time STARTING
+    transitions to RECORDING, chunks are cleared. This is a very narrow
+    race window. Low priority.
+
+  Step 3.5 — Fix: Service worker doesn't track paused duration for timer
+  ──────────────────────────────────────────────────────────────────────
+    Related to 3.2. Add these variables to service-worker.js:
+      let pausedAt = 0;
+      let totalPausedMs = 0;
+
+    In pauseRecording(), after setting state:
+      pausedAt = Date.now();
+
+    In resumeRecording(), before setting state:
+      if (pausedAt > 0) {
+        totalPausedMs += Date.now() - pausedAt;
+        pausedAt = 0;
+      }
+      // Update the effective start time
+      const originalStart = (await chrome.storage.session.get('recordingStartTime')).recordingStartTime;
+      const adjustedStart = originalStart + totalPausedMs;
+      // DON'T overwrite recordingStartTime (need original for total duration)
+      // Instead, broadcast the adjusted start time
+
+    In setRecordingState(), include adjustedStartTime in the broadcast:
+      const adjustedStart = originalStart
+        ? originalStart + totalPausedMs
+        : Date.now();
+
+    This ensures both the popup and floating UI show the correct timer.
+
+  TESTING PHASE 3:
+    □ Start recording, wait 30s, open popup → timer should show ~00:00:30
+    □ Pause for 10s, resume → timer should continue from where it paused
+    □ Floating UI timer matches popup timer
+    □ Close and reopen popup during recording → timer still correct
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│  PHASE 4: Integration Testing & Edge Cases                                   │
+│  No code changes — testing only                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+  Step 4.1 — Full lifecycle test
+  ──────────────────────────────
+    □ Start recording on a YouTube video tab
+    □ Verify floating UI appears with timer counting
+    □ Verify popup shows recording state
+    □ Pause via floating UI → video pauses, timer freezes, popup updates
+    □ Resume via floating UI → video resumes, timer continues, popup updates
+    □ Pause via popup → video pauses, floating UI updates
+    □ Resume via popup → video resumes, floating UI updates
+    □ Stop recording → file downloads, floating UI removed
+
+  Step 4.2 — Recovery test
+  ────────────────────────
+    □ Start recording
+    □ Navigate away from the tab (kills content scripts)
+    □ Force-kill service worker via chrome://serviceworker-internals
+    □ Open popup → badge shows '!', recovery banner appears
+    □ Click Recover → offscreen doc spins up, exports chunks, file downloads
+    □ Badge clears, banner hides
+
+  Step 4.3 — Auto-pause + media sync interaction
+  ───────────────────────────────────────────────
+    □ Enable auto-pause toggle
+    □ Start recording on a tab with video playing
+    □ Pause the video manually → recording auto-pauses
+    □ Resume the video → recording auto-resumes
+    □ Now manually pause recording (while video plays) → video should pause
+    □ Resume recording → video should resume
+
+  Step 4.4 — Context menu test
+  ────────────────────────────
+    □ Start recording via context menu
+    □ Pause/resume via context menu → media sync should still work
+    □ Stop via context menu
+
+  Step 4.5 — Edge cases
+  ─────────────────────
+    □ Multiple videos on page — pause recording pauses all, resume resumes only those we paused
+    □ Tab with no media — pause/resume should work without errors
+    □ DRM bypass mode (desktop capture) — full flow should work
+    □ Recording on chrome:// or restricted pages — should fail gracefully
+    □ Very long recording (>10 min) — timer accuracy, chunk storage
+
+================================================================================
+6. TESTING CHECKLIST (Summary)
+================================================================================
+
+  CRITICAL FIXES:
+    [  ] Recover button triggers file download
+    [  ] Discard button clears chunks and hides banner
+    [  ] Badge '!' clears after recovery/discard
+
+  MEDIA SYNC:
+    [  ] Manual pause → page videos pause
+    [  ] Manual resume → page videos resume
+    [  ] Only videos that were playing get paused
+    [  ] Auto-pause doesn't double-pause
+    [  ] Works from both popup and floating UI
+
+  TIMER SYNC:
+    [  ] Popup timer matches actual elapsed time when opened mid-recording
+    [  ] Timer accounts for paused duration correctly
+    [  ] Floating UI timer matches popup timer
+
+  STABILITY:
+    [  ] No console errors during normal operation
+    [  ] No orphaned offscreen documents after recovery
+    [  ] Service worker keep-alive works during long recordings
+    [  ] Context menus update correctly for all state transitions
+
+================================================================================
+  END OF IMPLEMENTATION PLAN
+================================================================================

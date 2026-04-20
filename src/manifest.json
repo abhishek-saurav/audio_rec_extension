@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Chrome Audio Recorder",
+  "name": "Audio Tab Recorder",
   "version": "2.0.0",
-  "description": "Capture, manage, and save audio streams from browser tabs.",
+  "description": "Capture every sound from your browser tabs.",
   "permissions": [
     "tabCapture",
     "desktopCapture",

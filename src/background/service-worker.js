@@ -1,5 +1,6 @@
 import { MESSAGES } from '../messaging/messages.js';
-import { RECORDING_STATES } from '../shared/constants.js';
+import { RECORDING_STATES, HISTORY_CONFIG } from '../shared/constants.js';
+import { buildFilename } from '../shared/utils.js';
 
 let recordingState = RECORDING_STATES.INACTIVE;
 
@@ -14,6 +15,12 @@ const KEEP_ALIVE_ALARM = 'recorder-keep-alive';
 (async () => {
   try {
     const data = await chrome.storage.session.get(['recordingState', 'recordedTabId']);
+
+    // Allow content scripts to access session storage for timer syncing
+    if (chrome.storage.session.setAccessLevel) {
+      await chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' });
+    }
+
     if (data.recordingState && data.recordingState !== RECORDING_STATES.INACTIVE) {
       console.warn('[SW] Restarted while recording was active. Previous state:', data.recordingState);
       // Recording was in progress but the SW was killed — the offscreen doc is gone.
@@ -30,20 +37,37 @@ const KEEP_ALIVE_ALARM = 'recorder-keep-alive';
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEP_ALIVE_ALARM) {
-    // Executing code resets the SW idle timer.
-    // If somehow the SW restarted and lost state, reset the alarm.
     if (recordingState === RECORDING_STATES.INACTIVE) {
       chrome.alarms.clear(KEEP_ALIVE_ALARM);
+      return;
+    }
+    // Update badge with elapsed recording time when popup is closed
+    if (recordingState === RECORDING_STATES.RECORDING) {
+      chrome.storage.session.get('recordingStartTime').then(data => {
+        if (data.recordingStartTime) {
+          const elapsed = Math.floor((Date.now() - data.recordingStartTime) / 1000);
+          const m = Math.floor(elapsed / 60);
+          const s = elapsed % 60;
+          const text = m >= 10 ? `${m}m` : `${m}:${String(s).padStart(2, '0')}`;
+          chrome.action.setBadgeText({ text }).catch(() => {});
+        }
+      }).catch(() => {});
     }
   }
 });
+
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen/offscreen.html';
 
 // ── Auto-pause state ──
 let recordedTabId = null;       // The tab we're capturing
-let autoPauseEnabled = false;   // User preference
+let autoPauseEnabled = true;    // User preference (default ON to match popup toggle)
 let autoSaveEnabled = false;    // User preference
 let isAutoPaused = false;       // True when we auto-paused (vs user-paused)
+let pausedAt = 0;               // Timestamp when recording was paused
+
+// ── v3.0: Smart filenames + history ──
+let recordingTabTitle = '';         // Captured tab title at recording start
+let recordingSessionStartTime = 0;  // Wall-clock start for duration calculation
 
 // ── Context menu IDs ──
 const MENU_START = 'recorder-start';
@@ -54,7 +78,6 @@ let contextMenusReady = false;
 
 // Edge does NOT support 'tab' context (Chrome-only). Detect the browser and
 // fall back to 'action' context so the menus appear on the extension icon.
-// Without this, onInstalled fails and the SW crashes on every update() call.
 const isEdge = navigator.userAgent.includes('Edg/');
 const menuContext = isEdge ? ['action'] : ['tab'];
 
@@ -85,7 +108,6 @@ chrome.runtime.onInstalled.addListener(() => {
       contexts: menuContext,
       visible: false,
     }, () => {
-      // All menus created — safe to update them now
       contextMenusReady = true;
       if (chrome.runtime.lastError) {
         console.warn('[SW] Context menu creation error:', chrome.runtime.lastError.message);
@@ -98,7 +120,7 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   switch (info.menuItemId) {
     case MENU_START:
-      startRecording(false /* drmBypass */, autoPauseEnabled)
+      startRecording(false, autoPauseEnabled)
         .catch((err) => console.error('[ContextMenu] Start failed:', err));
       break;
     case MENU_STOP:
@@ -125,8 +147,6 @@ chrome.runtime.onConnect.addListener((port) => {
       console.warn('[SW] Offscreen keep-alive port disconnected. Recording State:', recordingState);
       chrome.alarms.clear(KEEP_ALIVE_ALARM);
 
-      // If we were actively recording when the offscreen doc died, that's an
-      // unexpected interruption. Notify the user via badge.
       if (recordingState === RECORDING_STATES.RECORDING || recordingState === RECORDING_STATES.PAUSED) {
         console.error('[SW] Recording was interrupted! Offscreen document was killed.');
         chrome.action.setBadgeText({ text: '!' });
@@ -140,9 +160,8 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  // Only handle messages targeted at the background, or without a target (from popup/content)
   if (request.target && request.target !== 'background') {
-    return; // Don't return false — that tells Chrome to close the message channel
+    return;
   }
 
   if (request.type === MESSAGES.START_RECORDING) {
@@ -161,38 +180,39 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     stopRecording()
       .then(() => sendResponse({ success: true }))
       .catch((error) => {
-        console.error("Failed to stop recording:", error);
+        console.error('Failed to stop recording:', error);
         sendResponse({ success: false, error: error.message });
       });
     return true;
   }
 
   if (request.type === MESSAGES.GET_RECORDING_STATE) {
-    sendResponse({ 
+    sendResponse({
       state: recordingState,
       autoPauseEnabled,
       isAutoPaused,
+      tabTitle: recordingTabTitle || '',
     });
     return false;
   }
 
   if (request.type === MESSAGES.PAUSE_RECORDING) {
-    isAutoPaused = false; // Manual pause
+    isAutoPaused = false;
     pauseRecording()
       .then(() => sendResponse({ success: true }))
       .catch((error) => {
-        console.error("Failed to pause:", error);
+        console.error('Failed to pause:', error);
         sendResponse({ success: false, error: error.message });
       });
     return true;
   }
 
   if (request.type === MESSAGES.RESUME_RECORDING) {
-    isAutoPaused = false; // Manual resume
+    isAutoPaused = false;
     resumeRecording()
       .then(() => sendResponse({ success: true }))
       .catch((error) => {
-        console.error("Failed to resume:", error);
+        console.error('Failed to resume:', error);
         sendResponse({ success: false, error: error.message });
       });
     return true;
@@ -210,29 +230,75 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.type === 'OFFSCREEN_HEARTBEAT') {
-    // Keep-alive ping from the offscreen document — no action needed.
     sendResponse({ alive: true });
     return false;
   }
 
-  // ── Toggle auto-pause setting ──
   if (request.type === 'SET_AUTO_PAUSE') {
     autoPauseEnabled = !!request.enabled;
-    console.log('[SW] Auto-pause set to:', autoPauseEnabled);
     sendResponse({ success: true });
     return false;
   }
 
+  // ── Recovery: spin up offscreen doc and forward ──
+  if (request.type === MESSAGES.RECOVER_RECORDING) {
+    (async () => {
+      try {
+        await setupOffscreenDocument();
+        const resp = await chrome.runtime.sendMessage({
+          type: MESSAGES.RECOVER_RECORDING,
+          target: 'offscreen'
+        });
+        chrome.action.setBadgeText({ text: '' });
+        sendResponse(resp || { success: false, error: 'No response from offscreen' });
+      } catch (err) {
+        console.error('[SW] Recovery failed:', err);
+        sendResponse({ success: false, error: err.message });
+      }
+    })();
+    return true;
+  }
+
+  if (request.type === MESSAGES.CLEAR_RECOVERY) {
+    (async () => {
+      try {
+        await setupOffscreenDocument();
+        const resp = await chrome.runtime.sendMessage({
+          type: MESSAGES.CLEAR_RECOVERY,
+          target: 'offscreen'
+        });
+        chrome.action.setBadgeText({ text: '' });
+        sendResponse(resp || { success: false, error: 'No response from offscreen' });
+        await closeOffscreenDocument();
+      } catch (err) {
+        console.error('[SW] Clear recovery failed:', err);
+        sendResponse({ success: false, error: err.message });
+      }
+    })();
+    return true;
+  }
+
   if (request.type === MESSAGES.DOWNLOAD_RECORDING) {
+    // Capture snapshot of metadata before cleanupSession() can clear it
+    const filename = buildFilename(recordingTabTitle || 'recording', request.extension || 'webm');
+    const duration = recordingSessionStartTime > 0 ? Date.now() - recordingSessionStartTime : 0;
+    const title = recordingTabTitle || 'Recording';
+    const format = request.extension || 'webm';
+    const size = request.size || 0;
+
     chrome.downloads.download({
       url: request.url,
-      filename: `recording_${new Date().getTime()}.${request.extension || 'webm'}`,
+      filename,
       saveAs: !autoSaveEnabled
     }, () => {
       closeOffscreenDocument();
+      addToHistory({ title, filename, format, size, duration, date: Date.now() });
+      recordingTabTitle = '';
+      recordingSessionStartTime = 0;
     });
     return false;
   }
+
 });
 
 // ── Media event handlers ──
@@ -240,13 +306,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 function handleMediaPaused(sender) {
   if (!autoPauseEnabled) return;
   if (recordingState !== RECORDING_STATES.RECORDING) return;
-  
-  // Only react to events from the tab we're recording
   if (!sender.tab || sender.tab.id !== recordedTabId) return;
-  
+
   console.log('[SW] Media paused on recorded tab — auto-pausing recording');
   isAutoPaused = true;
-  
   pauseRecording().catch((err) => {
     console.error('[SW] Auto-pause failed:', err);
     isAutoPaused = false;
@@ -256,14 +319,11 @@ function handleMediaPaused(sender) {
 function handleMediaPlaying(sender) {
   if (!autoPauseEnabled) return;
   if (recordingState !== RECORDING_STATES.PAUSED) return;
-  if (!isAutoPaused) return; // Don't auto-resume if user manually paused
-  
-  // Only react to events from the tab we're recording
+  if (!isAutoPaused) return;
   if (!sender.tab || sender.tab.id !== recordedTabId) return;
-  
+
   console.log('[SW] Media resumed on recorded tab — auto-resuming recording');
   isAutoPaused = false;
-  
   resumeRecording().catch((err) => {
     console.error('[SW] Auto-resume failed:', err);
   });
@@ -272,9 +332,8 @@ function handleMediaPlaying(sender) {
 // ── Recording lifecycle ──
 
 async function startRecording(drmBypass, autoPause, audioFormat, autoSave) {
-  // Fetch defaults from storage if not provided (e.g., from context menu)
   const prefs = await chrome.storage.local.get({
-    audioFormat: 'wav',
+    audioFormat: 'mp3',
     autoSave: false
   });
 
@@ -287,54 +346,43 @@ async function startRecording(drmBypass, autoPause, audioFormat, autoSave) {
   isAutoPaused = false;
 
   try {
-    // 0. Ensure we start clean by closing any zombie offscreen documents
     await closeOffscreenDocument();
-
-    // 1. Ensure Offscreen Document exists
     await setupOffscreenDocument();
 
-    // 2. Get the active tab
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tabs || tabs.length === 0) {
-      throw new Error('No active tab found to capture.');
-    }
+    if (!tabs || tabs.length === 0) throw new Error('No active tab found to capture.');
     const tab = tabs[0];
     recordedTabId = tab.id;
 
-    // 3. Get the stream ID
+    // v3.0: capture tab title for smart filename
+    recordingTabTitle = tab.title || '';
+    recordingSessionStartTime = Date.now();
+
     let streamId;
     if (drmBypass) {
       streamId = await new Promise((resolve, reject) => {
         chrome.desktopCapture.chooseDesktopMedia(['screen', 'window', 'tab'], tab, (id) => {
-          if (chrome.runtime.lastError) {
-            return reject(new Error(chrome.runtime.lastError.message));
-          }
-          if (!id) {
-            return reject(new Error('User canceled screen capture.'));
-          }
+          if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+          if (!id) return reject(new Error('User canceled screen capture.'));
           resolve(id);
         });
       });
     } else {
       streamId = await new Promise((resolve, reject) => {
         chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id }, (id) => {
-          if (chrome.runtime.lastError) {
-            return reject(new Error(chrome.runtime.lastError.message));
-          }
+          if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
           resolve(id);
         });
       });
     }
 
-    if (!streamId) {
-      throw new Error('Could not get media stream ID.');
-    }
+    if (!streamId) throw new Error('Could not get media stream ID.');
 
     const offscreenResp = await chrome.runtime.sendMessage({
       type: MESSAGES.START_RECORDING,
       target: 'offscreen',
-      streamId: streamId,
-      drmBypass: drmBypass,
+      streamId,
+      drmBypass,
       audioFormat: format
     });
 
@@ -342,13 +390,15 @@ async function startRecording(drmBypass, autoPause, audioFormat, autoSave) {
       throw new Error((offscreenResp && offscreenResp.error) || 'Offscreen failed to start recording.');
     }
 
-    // 5. Inject media monitor content script if auto-pause is enabled
-    if (autoPauseEnabled) {
-      await injectMediaMonitor(tab.id);
-    }
+    await injectFloatingUI(tab.id);
+    await injectMediaMonitor(tab.id);
+
+    const startTime = Date.now();
+    await chrome.storage.session.set({ recordingStartTime: startTime });
 
     setRecordingState(RECORDING_STATES.RECORDING);
     chrome.alarms.create(KEEP_ALIVE_ALARM, { periodInMinutes: 0.4 }); // fires every ~24s
+
   } catch (err) {
     cleanupSession();
     setRecordingState(RECORDING_STATES.INACTIVE);
@@ -362,10 +412,9 @@ async function stopRecording() {
 
   chrome.alarms.clear(KEEP_ALIVE_ALARM);
 
-  // Clean up content script before stopping
   await removeMediaMonitor();
+  await removeFloatingUI();
 
-  // Signal the offscreen document to stop
   await chrome.runtime.sendMessage({
     type: MESSAGES.STOP_RECORDING,
     target: 'offscreen'
@@ -376,41 +425,51 @@ async function stopRecording() {
 }
 
 async function pauseRecording() {
-  if (recordingState !== RECORDING_STATES.RECORDING) {
-    throw new Error('Not currently recording.');
-  }
+  if (recordingState !== RECORDING_STATES.RECORDING) throw new Error('Not currently recording.');
 
   const resp = await chrome.runtime.sendMessage({
     type: MESSAGES.PAUSE_RECORDING,
     target: 'offscreen'
   });
 
-  console.log('[SW] Pause response from offscreen:', resp);
+  if (resp && !resp.success) throw new Error(resp.error || 'Offscreen failed to pause.');
 
-  if (resp && !resp.success) {
-    throw new Error(resp.error || 'Offscreen failed to pause.');
-  }
-
+  pausedAt = Date.now();
   setRecordingState(RECORDING_STATES.PAUSED);
+
+  if (recordedTabId) {
+    chrome.tabs.sendMessage(recordedTabId, { type: MESSAGES.PAUSE_TAB_MEDIA }).catch(() => {});
+  }
 }
 
 async function resumeRecording() {
-  if (recordingState !== RECORDING_STATES.PAUSED) {
-    throw new Error('Not currently paused.');
-  }
+  if (recordingState !== RECORDING_STATES.PAUSED) throw new Error('Not currently paused.');
 
   const resp = await chrome.runtime.sendMessage({
     type: MESSAGES.RESUME_RECORDING,
     target: 'offscreen'
   });
 
-  console.log('[SW] Resume response from offscreen:', resp);
+  if (resp && !resp.success) throw new Error(resp.error || 'Offscreen failed to resume.');
 
-  if (resp && !resp.success) {
-    throw new Error(resp.error || 'Offscreen failed to resume.');
+  // Shift recordingStartTime forward by the paused duration so elapsed time
+  // always equals active (non-paused) recording time.
+  if (pausedAt > 0) {
+    const pauseDuration = Date.now() - pausedAt;
+    const data = await chrome.storage.session.get('recordingStartTime');
+    if (data.recordingStartTime) {
+      await chrome.storage.session.set({
+        recordingStartTime: data.recordingStartTime + pauseDuration
+      });
+    }
+    pausedAt = 0;
   }
 
   setRecordingState(RECORDING_STATES.RECORDING);
+
+  if (recordedTabId) {
+    chrome.tabs.sendMessage(recordedTabId, { type: MESSAGES.RESUME_TAB_MEDIA }).catch(() => {});
+  }
 }
 
 // ── Content script injection ──
@@ -421,19 +480,35 @@ async function injectMediaMonitor(tabId) {
       target: { tabId, allFrames: true },
       files: ['content/media-monitor.js'],
     });
-    console.log('[SW] Media monitor injected into tab', tabId);
   } catch (err) {
     console.warn('[SW] Could not inject media monitor:', err.message);
-    // Non-fatal — auto-pause just won't work for this tab
   }
 }
 
 async function removeMediaMonitor() {
-  if (!recordedTabId) return;
+  if (recordedTabId) {
+    try {
+      await chrome.tabs.sendMessage(recordedTabId, { type: 'CLEANUP_MEDIA_MONITOR' });
+    } catch { /* Tab may be closed */ }
+  }
+}
+
+async function injectFloatingUI(tabId) {
   try {
-    await chrome.tabs.sendMessage(recordedTabId, { type: 'CLEANUP_MEDIA_MONITOR' });
-  } catch (e) {
-    // Tab may have been closed
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: false },
+      files: ['content/floating-ui.js']
+    });
+  } catch (err) {
+    console.warn('[SW] Could not inject Floating UI:', err.message);
+  }
+}
+
+async function removeFloatingUI() {
+  if (recordedTabId) {
+    try {
+      await chrome.tabs.sendMessage(recordedTabId, { type: 'CLEANUP_FLOATING_UI' });
+    } catch { /* Tab may be closed */ }
   }
 }
 
@@ -443,10 +518,7 @@ async function setupOffscreenDocument() {
   const existingContexts = await chrome.runtime.getContexts({
     contextTypes: ['OFFSCREEN_DOCUMENT']
   });
-
-  if (existingContexts.length > 0) {
-    return;
-  }
+  if (existingContexts.length > 0) return;
 
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_DOCUMENT_PATH,
@@ -460,12 +532,23 @@ async function closeOffscreenDocument() {
     const existingContexts = await chrome.runtime.getContexts({
       contextTypes: ['OFFSCREEN_DOCUMENT'],
     });
-
-    if (existingContexts.length > 0) {
-      await chrome.offscreen.closeDocument();
-    }
+    if (existingContexts.length > 0) await chrome.offscreen.closeDocument();
   } catch (e) {
     console.warn('Error closing offscreen document:', e);
+  }
+}
+
+// ── History management ──
+
+async function addToHistory(entry) {
+  try {
+    const data = await chrome.storage.local.get({ [HISTORY_CONFIG.STORAGE_KEY]: [] });
+    const history = data[HISTORY_CONFIG.STORAGE_KEY];
+    history.unshift(entry);
+    history.splice(HISTORY_CONFIG.MAX_ITEMS);
+    await chrome.storage.local.set({ [HISTORY_CONFIG.STORAGE_KEY]: history });
+  } catch (err) {
+    console.warn('[SW] Could not save to history:', err);
   }
 }
 
@@ -474,42 +557,54 @@ async function closeOffscreenDocument() {
 function cleanupSession() {
   recordedTabId = null;
   isAutoPaused = false;
+  pausedAt = 0;
 }
 
 function setRecordingState(newState) {
   recordingState = newState;
 
-  // Persist state to session storage for SW restart recovery
-  chrome.storage.session.set({
-    recordingState: newState,
-    recordedTabId,
-  }).catch(() => {});
+  chrome.storage.session.set({ recordingState: newState, recordedTabId }).catch(() => {});
 
-  // Clear the "interrupted" badge when transitioning to a known-good state
-  if (newState === RECORDING_STATES.RECORDING || newState === RECORDING_STATES.INACTIVE) {
+  // Badge: live timer when recording (alarm updates it), pause indicator, clear when done
+  if (newState === RECORDING_STATES.RECORDING) {
+    chrome.action.setBadgeText({ text: 'REC' }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: '#3fb950' }).catch(() => {});
+  } else if (newState === RECORDING_STATES.PAUSED) {
+    chrome.action.setBadgeText({ text: '⏸' }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: '#e3b341' }).catch(() => {});
+  } else if (newState === RECORDING_STATES.INACTIVE) {
     chrome.action.setBadgeText({ text: '' }).catch(() => {});
   }
 
+  // Broadcast to Runtime (Popup/Options)
   chrome.runtime.sendMessage({
     type: MESSAGES.RECORDING_STATE,
     state: newState,
     isAutoPaused,
+    tabTitle: recordingTabTitle || '',
   }).catch(() => {});
 
-  // Update context menu visibility based on new state
+  // Broadcast to Tab (Floating UI)
+  if (recordedTabId) {
+    chrome.storage.session.get(['recordingStartTime'], (result) => {
+      chrome.tabs.sendMessage(recordedTabId, {
+        type: MESSAGES.RECORDING_STATE,
+        state: newState,
+        startTime: result.recordingStartTime
+      }).catch(() => {});
+    });
+  }
+
   updateContextMenus(newState);
 }
 
 function updateContextMenus(state) {
-  // Don't attempt updates if menus were never created (e.g. Edge first run)
   if (!contextMenusReady) return;
 
   const isInactive = state === RECORDING_STATES.INACTIVE;
   const isRecording = state === RECORDING_STATES.RECORDING;
   const isPaused = state === RECORDING_STATES.PAUSED;
 
-  // chrome.contextMenus.update() is callback-based — errors are async and
-  // bypass try-catch. Use a callback to swallow errors silently.
   const noop = () => { if (chrome.runtime.lastError) { /* swallow */ } };
   chrome.contextMenus.update(MENU_START, { visible: isInactive }, noop);
   chrome.contextMenus.update(MENU_STOP, { visible: isRecording || isPaused }, noop);
