@@ -122,8 +122,17 @@ function releaseWebLock() {
 
 // ── Session lifecycle ──
 
+const AUDIO_CTX_LIMIT = 6; // Chrome caps AudioContexts per document at ~6
+
 async function startSession(tabId, streamId, drmBypass, audioFormat = 'wav') {
   if (sessions.has(tabId)) throw new Error(`Session for tab ${tabId} already active`);
+
+  if (audioFormat === 'wav' || audioFormat === 'mp3') {
+    const audioCtxCount = [...sessions.values()].filter(s => s.format === 'wav' || s.format === 'mp3').length;
+    if (audioCtxCount >= AUDIO_CTX_LIMIT) {
+      throw new Error(`Max ${AUDIO_CTX_LIMIT} concurrent WAV/MP3 recordings reached (browser AudioContext limit). Switch to WebM to record more tabs simultaneously.`);
+    }
+  }
 
   const tabIdStr = String(tabId);
   const onSave = (chunk) => saveChunk(tabIdStr, chunk);

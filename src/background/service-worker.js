@@ -83,7 +83,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // ── Context menus ──
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({ id: 'recorder-start', title: '🎙️ Start Recording This Tab', contexts: menuContext, visible: true });
+    const startProps = { id: 'recorder-start', title: '🎙️ Start Recording This Tab', contexts: menuContext, visible: true };
+    if (menuContext[0] === 'tab') startProps.targetUrlPatterns = ['http://*/*', 'https://*/*', 'ftp://*/*'];
+    chrome.contextMenus.create(startProps);
     chrome.contextMenus.create({ id: 'recorder-pause', title: '⏸️ Pause Recording', contexts: menuContext, visible: false });
     chrome.contextMenus.create({ id: 'recorder-resume', title: '▶️ Resume Recording', contexts: menuContext, visible: false });
     chrome.contextMenus.create({ id: 'recorder-stop', title: '⏹️ Stop Recording', contexts: menuContext, visible: false }, () => {
@@ -97,6 +99,10 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (!tabId) return;
   switch (info.menuItemId) {
     case 'recorder-start':
+      if (!tab?.url || /^(chrome|chrome-extension|edge|about|data|blob|devtools):/.test(tab.url)) {
+        console.warn('[CM] Ignoring record request on restricted URL:', tab?.url);
+        return;
+      }
       startRecording(tabId, false, true).catch(err => console.error('[CM] Start failed:', err));
       break;
     case 'recorder-stop':
@@ -347,6 +353,10 @@ async function startRecording(tabId, drmBypass, autoPause, audioFormat, autoSave
     const tab = await chrome.tabs.get(tabId);
     const sess = sessions.get(tabId);
     sess.tabTitle = tab.title || '';
+
+    if (!tab.url || /^(chrome|chrome-extension|edge|about|data|blob|devtools):/.test(tab.url)) {
+      throw new Error('Cannot record Chrome internal pages. Open a website first.');
+    }
 
     let streamId;
     if (drmBypass) {
