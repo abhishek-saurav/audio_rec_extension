@@ -89,20 +89,12 @@ export class WavEncoder {
     await this._saveChunk(blob);
   }
 
-  stop() {
-    return new Promise(async (resolve) => {
-      if (!this.processor) {
-        resolve();
-        return;
-      }
-      this.isRecording = false;
-      this.processor.disconnect();
-      this.processor = null;
-      
-      // Flush anything remaining
-      await this.flushBuffer();
-      resolve();
-    });
+  async stop() {
+    if (!this.processor) return;
+    this.isRecording = false;
+    this.processor.disconnect();
+    this.processor = null;
+    await this.flushBuffer();
   }
 
   isActive() {

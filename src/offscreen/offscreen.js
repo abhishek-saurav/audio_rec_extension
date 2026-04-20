@@ -83,6 +83,7 @@ function ensureKeepAlive() {
   keepAlivePort = chrome.runtime.connect({ name: 'offscreen-keep-alive' });
   keepAlivePort.onDisconnect.addListener(() => {
     console.warn('[Offscreen] SW disconnected — stopping all sessions');
+    keepAlivePort = null;
     stopHeartbeat();
     for (const tabId of [...sessions.keys()]) {
       stopSession(tabId).catch(() => {});
@@ -154,6 +155,10 @@ async function startSession(tabId, streamId, drmBypass, audioFormat = 'wav') {
 
   const { recordStream, audioContext, sourceNode } = splitter.setup(stream, drmBypass);
 
+  // Register session BEFORE starting encoders so handleTrackEnded finds it
+  // if a track-end event fires during encoder setup.
+  sessions.set(tabId, { stream, splitter, recorder, wavEncoder, mp3Encoder, format: audioFormat, tabIdStr });
+
   if (audioFormat === 'wav') {
     wavEncoder.start(audioContext, sourceNode, onSave, err => console.error('[Offscreen] WavEncoder error:', err));
   } else if (audioFormat === 'mp3') {
@@ -161,8 +166,6 @@ async function startSession(tabId, streamId, drmBypass, audioFormat = 'wav') {
   } else {
     recorder.start(recordStream, onSave, err => console.error('[Offscreen] MediaRecorder error:', err));
   }
-
-  sessions.set(tabId, { stream, splitter, recorder, wavEncoder, mp3Encoder, format: audioFormat, tabIdStr });
 }
 
 async function handleTrackEnded(tabId) {
@@ -193,16 +196,17 @@ async function stopSession(tabId) {
 
   const { stream, splitter, recorder, wavEncoder, mp3Encoder, format, tabIdStr } = sess;
 
-  if (format === 'wav') await wavEncoder.stop();
-  else if (format === 'mp3') await mp3Encoder.stop();
-  else await recorder.stop();
+  try {
+    if (format === 'wav') await wavEncoder.stop();
+    else if (format === 'mp3') await mp3Encoder.stop();
+    else await recorder.stop();
 
-  await exportSession(tabId, tabIdStr, format);
-
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  splitter.close();
-
-  releaseKeepAliveIfIdle();
+    await exportSession(tabId, tabIdStr, format);
+  } finally {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    splitter.close();
+    releaseKeepAliveIfIdle();
+  }
 }
 
 async function exportSession(tabId, tabIdStr, format) {

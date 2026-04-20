@@ -543,9 +543,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (tabId === myTabId) {
       isAutoPaused = !!request.isAutoPaused;
       if (request.tabTitle !== undefined) currentTabTitle = request.tabTitle;
-      if (state === RECORDING_STATES.INACTIVE) {
-        elapsedBeforePause = 0;
-      }
       updateUI(state);
     }
 

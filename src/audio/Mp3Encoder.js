@@ -98,28 +98,17 @@ export class Mp3Encoder {
     await this._saveChunk(blob);
   }
 
-  stop() {
-    return new Promise(async (resolve) => {
-      if (!this.processor) {
-        resolve();
-        return;
-      }
-      this.isRecording = false;
-      this.processor.disconnect();
-      this.processor = null;
-      
-      // Flush the internal lamejs buffer remaining
-      const finalBuf = this.encoder.flush();
-      if (finalBuf.length > 0) {
-        this.mp3Chunks.push(new Int8Array(finalBuf));
-      }
-
-      // Flush all remaining chunks to store
-      await this.flushChunks();
-      
-      this.encoder = null;
-      resolve();
-    });
+  async stop() {
+    if (!this.processor) return;
+    this.isRecording = false;
+    this.processor.disconnect();
+    this.processor = null;
+    const finalBuf = this.encoder.flush();
+    if (finalBuf.length > 0) {
+      this.mp3Chunks.push(new Int8Array(finalBuf));
+    }
+    await this.flushChunks();
+    this.encoder = null;
   }
 
   isActive() {
