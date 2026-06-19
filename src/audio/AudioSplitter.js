@@ -37,6 +37,7 @@ export class AudioSplitter {
     // Branch A: Passthrough to destination.
     // When using 'desktop' capture (drmBypass), the system already plays the audio. Playing it again causes echo.
     // When using 'tab' capture, Chrome mutes the tab and routes audio to this stream. We MUST play it back so the user can hear it.
+    this.isDrmBypass = isDrmBypass;
     this.monitorGain = this.audioContext.createGain();
     this.monitorGain.gain.value = isDrmBypass ? 0 : 1;
     this.sourceNode.connect(this.monitorGain);
@@ -68,7 +69,7 @@ export class AudioSplitter {
   }
 
   setSilentMode(silent) {
-    if (this.monitorGain) {
+    if (this.monitorGain && !this.isDrmBypass) {
       this.monitorGain.gain.value = silent ? 0 : 1;
     }
   }

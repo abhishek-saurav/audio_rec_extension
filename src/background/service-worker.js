@@ -1,6 +1,7 @@
 import { MESSAGES } from '../messaging/messages.js';
 import { RECORDING_STATES, HISTORY_CONFIG } from '../shared/constants.js';
 import { buildFilename } from '../shared/utils.js';
+import { getOrphanedSessions } from '../storage/RecordingStore.js';
 
 // ── Session store ──
 // Map<tabId (number), SessionData>
@@ -99,7 +100,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (!tabId) return;
   switch (info.menuItemId) {
     case 'recorder-start':
-      if (!tab?.url || /^(chrome|chrome-extension|edge|about|data|blob|devtools):/.test(tab.url)) {
+      if (tab?.url && /^(chrome|chrome-extension|edge|about|data|blob|devtools):/.test(tab.url)) {
         console.warn('[CM] Ignoring record request on restricted URL:', tab?.url);
         return;
       }
@@ -160,7 +161,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.type === MESSAGES.START_RECORDING) {
     const tabId = resolvedTabId;
     if (!tabId) { sendResponse({ success: false, error: 'tabId required' }); return false; }
-    startRecording(tabId, request.drmBypass, request.autoPause, request.audioFormat, request.autoSave)
+    startRecording(tabId, request.drmBypass, request.autoPause, request.audioFormat, request.autoSave, request.streamId)
       .then(() => sendResponse({ success: true }))
       .catch(err => {
         console.error('[SW] Start failed:', err);
@@ -231,6 +232,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  if (request.type === MESSAGES.TOGGLE_PLAYBACK_MUTE) {
+    const tabId = sender.tab?.id || resolvedTabId;
+    if (!tabId) { sendResponse({ success: false }); return false; }
+    chrome.runtime.sendMessage({ type: MESSAGES.TOGGLE_PLAYBACK_MUTE, target: 'offscreen', tabId })
+      .then(resp => sendResponse(resp || { success: false }))
+      .catch(() => sendResponse({ success: false }));
+    return true;
+  }
+
   if (request.type === MESSAGES.MEDIA_PAUSED) { handleMediaPaused(sender); return false; }
   if (request.type === MESSAGES.MEDIA_PLAYING) { handleMediaPlaying(sender); return false; }
 
@@ -266,6 +276,40 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         chrome.action.setBadgeText({ text: '' });
         sendResponse(resp || { success: false, error: 'No response from offscreen' });
         await closeOffscreenDocument();
+      } catch (err) {
+        sendResponse({ success: false, error: err.message });
+      }
+    })();
+    return true;
+  }
+
+  if (request.type === MESSAGES.CONTINUE_RECORDING) {
+    (async () => {
+      try {
+        const orphaned = await getOrphanedSessions();
+        if (orphaned.length === 0) {
+          sendResponse({ success: false, error: 'No recoverable sessions found.' });
+          return;
+        }
+
+        // Use the most recent interrupted session
+        const session = [...orphaned].sort(
+          (a, b) => (b.metadata?.startTime || 0) - (a.metadata?.startTime || 0)
+        )[0];
+        const originalTabId = Number(session.tabId);
+        const tabUrl = session.metadata?.tabUrl || '';
+        const tabTitle = session.metadata?.tabTitle || '';
+        const format = session.metadata?.format || 'mp3';
+
+        const tabResult = await findOrOpenTab(originalTabId, tabUrl);
+        if (!tabResult) {
+          sendResponse({ success: false, needsManualOpen: true, tabUrl, tabTitle });
+          return;
+        }
+
+        await startRecording(tabResult.tabId, false, true, format, false, null, true, originalTabId);
+        chrome.action.setBadgeText({ text: '' });
+        sendResponse({ success: true });
       } catch (err) {
         sendResponse({ success: false, error: err.message });
       }
@@ -331,7 +375,50 @@ function handleMediaPlaying(sender) {
 
 // ── Recording lifecycle ──
 
-async function startRecording(tabId, drmBypass, autoPause, audioFormat, autoSave) {
+async function findOrOpenTab(originalTabId, tabUrl) {
+  // Try the original tab first (it may still be open)
+  try {
+    const tab = await chrome.tabs.get(originalTabId);
+    if (tab) {
+      await chrome.tabs.update(originalTabId, { active: true });
+      await new Promise(resolve => setTimeout(resolve, 200));
+      return { tabId: originalTabId, opened: false };
+    }
+  } catch {} // Tab was closed
+
+  // Try opening the URL in a new tab
+  if (tabUrl && !/^(chrome|chrome-extension|edge|about:|data:|blob:|devtools:)/.test(tabUrl)) {
+    const newTab = await chrome.tabs.create({ url: tabUrl, active: true });
+    await waitForTabLoad(newTab.id);
+    return { tabId: newTab.id, opened: true };
+  }
+
+  return null; // Cannot recover without manual user action
+}
+
+async function waitForTabLoad(tabId, timeoutMs = 15000) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab?.status === 'complete') return;
+  } catch { return; }
+
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve();
+    }, timeoutMs);
+    const listener = (id, changeInfo) => {
+      if (id === tabId && changeInfo.status === 'complete') {
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve();
+      }
+    };
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
+
+async function startRecording(tabId, drmBypass, autoPause, audioFormat, autoSave, preStreamId = null, continueMode = false, originalTabId = null) {
   const prefs = await chrome.storage.local.get({ audioFormat: 'mp3', autoSave: false });
   const format = audioFormat || prefs.audioFormat;
   const saveAuto = (autoSave === undefined) ? prefs.autoSave : !!autoSave;
@@ -354,12 +441,17 @@ async function startRecording(tabId, drmBypass, autoPause, audioFormat, autoSave
     const sess = sessions.get(tabId);
     sess.tabTitle = tab.title || '';
 
-    if (!tab.url || /^(chrome|chrome-extension|edge|about|data|blob|devtools):/.test(tab.url)) {
+    // Only block explicitly restricted schemes. Empty URL (tab still loading)
+    // is allowed through — tabCapture will fail naturally and the error
+    // message transform below will show a readable message.
+    if (tab.url && /^(chrome|chrome-extension|edge|about:|data:|blob:|devtools:)/.test(tab.url)) {
       throw new Error('Cannot record Chrome internal pages. Open a website first.');
     }
 
     let streamId;
-    if (drmBypass) {
+    if (preStreamId) {
+      streamId = preStreamId;
+    } else if (drmBypass) {
       streamId = await new Promise((resolve, reject) => {
         chrome.desktopCapture.chooseDesktopMedia(['screen', 'window', 'tab'], tab, (id) => {
           if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
@@ -368,14 +460,23 @@ async function startRecording(tabId, drmBypass, autoPause, audioFormat, autoSave
         });
       });
     } else {
+      // tabCapture requires the target tab to be the active tab in its window.
+      // Activate it programmatically and wait for Chrome to register the change
+      // before calling getMediaStreamId.
+      await chrome.tabs.update(tabId, { active: true });
+      await new Promise(resolve => {
+        let settled = false;
+        const finish = () => { if (!settled) { settled = true; resolve(); } };
+        const handler = (info) => { if (info.tabId === tabId) { chrome.tabs.onActivated.removeListener(handler); finish(); } };
+        chrome.tabs.onActivated.addListener(handler);
+        setTimeout(finish, 400); // fallback if tab was already active
+      });
+
       streamId = await new Promise((resolve, reject) => {
         chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
           if (chrome.runtime.lastError) {
             const msg = chrome.runtime.lastError.message || '';
-            if (msg.includes('Chrome pages cannot be captured') || msg.includes('activeTab permission')) {
-              return reject(new Error('Cannot record this page — Chrome internal pages (chrome://, extensions, new-tab) cannot be captured. Navigate to a regular website first.'));
-            }
-            return reject(new Error(msg));
+            return reject(new Error(msg || 'tabCapture failed. Try the DRM bypass toggle.'));
           }
           resolve(id);
         });
@@ -391,6 +492,10 @@ async function startRecording(tabId, drmBypass, autoPause, audioFormat, autoSave
       streamId,
       drmBypass,
       audioFormat: format,
+      tabUrl: tab.url || '',
+      tabTitle: tab.title || '',
+      continueMode: !!continueMode,
+      originalTabId: continueMode ? String(originalTabId ?? tabId) : null,
     });
 
     if (!offscreenResp?.success) {

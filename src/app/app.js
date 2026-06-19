@@ -168,6 +168,14 @@ function renderTabList() {
   ui.tabList.innerHTML = html;
   ui.tabList.scrollTop = scrollTop;
 
+  ui.tabList.querySelectorAll('.tab-favicon[data-tabid-fav]').forEach(img => {
+    img.addEventListener('error', () => {
+      img.style.display = 'none';
+      const ph = img.nextElementSibling;
+      if (ph) ph.style.display = 'flex';
+    });
+  });
+
   ui.tabList.querySelectorAll('.btn-rec[data-action="start"]').forEach(btn =>
     btn.addEventListener('click', () => startRecording(Number(btn.dataset.tabid)))
   );
@@ -176,6 +184,9 @@ function renderTabList() {
   );
   ui.tabList.querySelectorAll('.tab-btn[data-action="pause"]').forEach(btn =>
     btn.addEventListener('click', () => togglePause(Number(btn.dataset.tabid)))
+  );
+  ui.tabList.querySelectorAll('.btn-refresh').forEach(btn =>
+    btn.addEventListener('click', () => reloadTab(Number(btn.dataset.tabid), btn))
   );
 }
 
@@ -191,8 +202,7 @@ function renderTabRow(tab) {
   const rowClass = isRec ? 'recording' : isPaused ? 'paused' : '';
 
   const faviconHtml = tab.favIconUrl
-    ? `<img class="tab-favicon" src="${escHtml(tab.favIconUrl)}" alt=""
-          onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
+    ? `<img class="tab-favicon" src="${escHtml(tab.favIconUrl)}" alt="" data-tabid-fav="${tab.id}">
        <div class="tab-favicon-ph" style="display:none">·</div>`
     : `<div class="tab-favicon-ph">·</div>`;
 
@@ -226,6 +236,7 @@ function renderTabRow(tab) {
         <div class="tab-title-row">
           <span class="tab-title${restricted ? ' muted' : ''}" title="${escHtml(tab.title || tab.url)}">${escHtml(tab.title || tab.url || 'Untitled')}</span>
           ${currentBadge}
+          <button class="btn-refresh" data-tabid="${tab.id}" title="Reload tab">↻</button>
         </div>
         ${domain ? `<div class="tab-domain">${escHtml(domain)}</div>` : ''}
       </div>
@@ -265,7 +276,9 @@ async function startRecording(tabId) {
     const resp = await chrome.runtime.sendMessage({
       type: MESSAGES.START_RECORDING,
       target: 'background',
-      tabId, drmBypass, autoPause,
+      tabId,
+      drmBypass,
+      autoPause,
       audioFormat: currentFormat,
       autoSave: prefs.autoSave,
     });
@@ -290,6 +303,18 @@ async function stopAll() {
     s.state === RECORDING_STATES.RECORDING || s.state === RECORDING_STATES.PAUSED
   );
   await Promise.all(active.map(s => stopSession(s.tabId)));
+}
+
+async function reloadTab(tabId, btn) {
+  btn.classList.add('spinning');
+  btn.disabled = true;
+  try {
+    await chrome.tabs.reload(tabId);
+  } catch (err) {
+    showToast('Could not reload tab');
+  } finally {
+    setTimeout(() => { btn.classList.remove('spinning'); btn.disabled = false; }, 1200);
+  }
 }
 
 async function togglePause(tabId) {
@@ -381,6 +406,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     clearHistoryBtn: document.getElementById('clearHistoryBtn'),
     recoveryBanner:  document.getElementById('recoveryBanner'),
     recoverySub:     document.getElementById('recoverySub'),
+    continueBtn:     document.getElementById('continueBtn'),
     recoverBtn:      document.getElementById('recoverBtn'),
     dismissBtn:      document.getElementById('dismissBtn'),
     settingsBtn:     document.getElementById('settingsBtn'),
@@ -407,12 +433,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   renderTabList();
   renderHistory();
 
-  // Recovery check
+  // Recovery check — only show when no recording is active (prevents banner during a continue session)
   try {
     const orphaned = await getOrphanedSessions();
     if (orphaned.length > 0 && !allSessions.some(s => s.state !== RECORDING_STATES.INACTIVE)) {
       const count = orphaned.reduce((n, s) => n + s.chunkCount, 0);
-      if (ui.recoverySub) ui.recoverySub.textContent = `${orphaned.length} session(s) · ${count} chunks`;
+      const firstTitle = orphaned[0]?.metadata?.tabTitle;
+      const label = firstTitle ? `"${firstTitle}"` : `${orphaned.length} session(s)`;
+      if (ui.recoverySub) ui.recoverySub.textContent = `${label} · ${count} chunks`;
       ui.recoveryBanner?.classList.remove('hidden');
     }
   } catch {}
@@ -499,6 +527,30 @@ document.addEventListener('DOMContentLoaded', async () => {
   ui.settingsBtn?.addEventListener('click', () => {
     if (chrome.runtime.openOptionsPage) chrome.runtime.openOptionsPage();
     else chrome.tabs.create({ url: 'options/options.html' });
+  });
+
+  ui.continueBtn?.addEventListener('click', async () => {
+    const origText = ui.continueBtn.textContent;
+    try {
+      ui.continueBtn.textContent = 'Opening…';
+      ui.continueBtn.disabled = true;
+      const resp = await chrome.runtime.sendMessage({ type: MESSAGES.CONTINUE_RECORDING, target: 'background' });
+      if (resp?.success) {
+        ui.recoveryBanner?.classList.add('hidden');
+      } else if (resp?.needsManualOpen) {
+        // Update banner to guide the user — keep it visible so Recover/Discard still work
+        const titleEl = ui.recoveryBanner?.querySelector('.recovery-title');
+        if (titleEl) titleEl.textContent = 'Action needed';
+        const urlHint = resp.tabUrl ? ` (${new URL(resp.tabUrl).hostname})` : '';
+        if (ui.recoverySub) ui.recoverySub.textContent = `Open the original page${urlHint} and click Record to continue.`;
+      } else {
+        throw new Error(resp?.error || 'Could not continue recording.');
+      }
+    } catch (err) {
+      showToast('Continue failed: ' + err.message);
+    } finally {
+      if (ui.continueBtn) { ui.continueBtn.textContent = origText; ui.continueBtn.disabled = false; }
+    }
   });
 
   ui.recoverBtn?.addEventListener('click', async () => {

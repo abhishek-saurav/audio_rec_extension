@@ -48,6 +48,10 @@ body {
   50%       { transform: scaleY(1); }
 }
 
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
 /* ── Header ── */
 
 .app-header {
@@ -149,8 +153,17 @@ body {
   transition: opacity 0.15s;
 }
 .link-btn:hover { opacity: 0.75; }
+.link-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .link-btn.danger { color: var(--red); }
 .link-btn.hidden { display: none; }
+.link-btn.primary {
+  background: var(--blue-dim);
+  border: 1px solid rgba(88,166,255,0.3);
+  border-radius: 4px;
+  padding: 2px 8px;
+  color: var(--blue);
+}
+.link-btn.primary:hover { opacity: 1; background: rgba(88,166,255,0.2); }
 
 /* ── Sections ── */
 
@@ -498,6 +511,26 @@ body {
   white-space: nowrap;
 }
 .tab-title.muted { color: var(--muted); }
+
+.btn-refresh {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 1px 3px;
+  border-radius: 4px;
+  opacity: 0;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+.tab-row:hover .btn-refresh { opacity: 1; }
+.btn-refresh:hover { color: var(--text); background: var(--border); }
+.btn-refresh:disabled { cursor: wait; }
+.btn-refresh.spinning { animation: spin 0.8s linear; color: var(--blue); opacity: 1; }
 
 .tab-current {
   font-size: 9px;

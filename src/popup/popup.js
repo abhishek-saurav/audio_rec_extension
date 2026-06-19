@@ -436,6 +436,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     canvas: document.getElementById('waveformCanvas'),
     settingsBtn: document.getElementById('settingsBtn'),
     recoveryBanner: document.getElementById('recoveryBanner'),
+    continueRecordingBtn: document.getElementById('continueRecordingBtn'),
     recoverBtn: document.getElementById('recoverBtn'),
     dismissRecoveryBtn: document.getElementById('dismissRecoveryBtn'),
     formatSelector: document.getElementById('formatSelector'),
@@ -501,15 +502,21 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Render other sessions
   renderActiveSessions();
 
-  // Recovery check
+  // Recovery check — only show banner when no recording is currently active anywhere.
+  // This prevents the banner appearing mid-session after a "Continue" on a different tab.
   try {
     const orphaned = await getOrphanedSessions();
     if (orphaned.length > 0) {
-      const stateResp = await chrome.runtime.sendMessage({ type: MESSAGES.GET_RECORDING_STATE, tabId: myTabId });
-      if (stateResp?.state === RECORDING_STATES.INACTIVE && ui.recoveryBanner) {
+      const hasAnyActive = allSessions.some(s => s.state !== RECORDING_STATES.INACTIVE);
+      if (!hasAnyActive && ui.recoveryBanner) {
         const count = orphaned.reduce((n, s) => n + s.chunkCount, 0);
+        const firstMeta = orphaned[0]?.metadata;
+        const tabTitle = firstMeta?.tabTitle;
         const sub = ui.recoveryBanner.querySelector('.recovery-sub');
-        if (sub) sub.textContent = `${orphaned.length} session(s) · ${count} chunks recoverable`;
+        if (sub) {
+          const label = tabTitle ? `"${tabTitle}"` : `${orphaned.length} session(s)`;
+          sub.textContent = `${label} · ${count} chunks`;
+        }
         ui.recoveryBanner.classList.remove('hidden');
       }
     }
@@ -582,6 +589,35 @@ document.addEventListener('DOMContentLoaded', async () => {
     ui.clearHistoryBtn.addEventListener('click', async () => {
       await chrome.storage.local.remove(HISTORY_CONFIG.STORAGE_KEY);
       renderHistory();
+    });
+  }
+
+  if (ui.continueRecordingBtn) {
+    ui.continueRecordingBtn.addEventListener('click', async () => {
+      try {
+        ui.continueRecordingBtn.disabled = true;
+        ui.continueRecordingBtn.textContent = 'Opening...';
+        const resp = await chrome.runtime.sendMessage({ type: MESSAGES.CONTINUE_RECORDING, target: 'background' });
+        if (resp?.success) {
+          if (ui.recoveryBanner) ui.recoveryBanner.classList.add('hidden');
+        } else if (resp?.needsManualOpen) {
+          // Update the banner subtitle to guide the user, keep banner visible
+          const sub = ui.recoveryBanner?.querySelector('.recovery-sub');
+          const title = ui.recoveryBanner?.querySelector('.recovery-title');
+          if (title) title.textContent = 'Action needed';
+          const urlHint = resp.tabUrl ? ` (${new URL(resp.tabUrl).hostname})` : '';
+          if (sub) sub.textContent = `Open the original page${urlHint} and click Start Recording to continue.`;
+        } else {
+          throw new Error(resp?.error || 'Could not continue recording.');
+        }
+      } catch (err) {
+        showError('Continue failed: ' + err.message);
+      } finally {
+        if (ui.continueRecordingBtn) {
+          ui.continueRecordingBtn.disabled = false;
+          ui.continueRecordingBtn.textContent = 'Continue';
+        }
+      }
     });
   }
 

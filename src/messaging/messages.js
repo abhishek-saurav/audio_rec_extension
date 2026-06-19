@@ -8,6 +8,7 @@ export const MESSAGES = {
   DOWNLOAD_RECORDING: 'DOWNLOAD_RECORDING',
   RECOVER_RECORDING: 'RECOVER_RECORDING',
   CLEAR_RECOVERY: 'CLEAR_RECOVERY',
+  CONTINUE_RECORDING: 'CONTINUE_RECORDING',
   // Media monitoring (content script ↔ service worker)
   MEDIA_PAUSED: 'MEDIA_PAUSED',
   MEDIA_PLAYING: 'MEDIA_PLAYING',
@@ -16,4 +17,6 @@ export const MESSAGES = {
   RESUME_TAB_MEDIA: 'RESUME_TAB_MEDIA',
   // Multi-tab session management
   GET_ALL_SESSIONS: 'GET_ALL_SESSIONS',
+  // Mute/unmute speaker playback without affecting the recording
+  TOGGLE_PLAYBACK_MUTE: 'TOGGLE_PLAYBACK_MUTE',
 };

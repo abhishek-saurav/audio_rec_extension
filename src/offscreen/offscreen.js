@@ -20,8 +20,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.target !== 'offscreen') return;
 
   if (request.type === MESSAGES.START_RECORDING) {
-    const { tabId, streamId, drmBypass, audioFormat } = request;
-    startSession(tabId, streamId, drmBypass, audioFormat)
+    const { tabId, streamId, drmBypass, audioFormat, continueMode, originalTabId, tabUrl, tabTitle } = request;
+    startSession(tabId, streamId, drmBypass, audioFormat, continueMode, originalTabId, tabUrl, tabTitle)
       .then(() => sendResponse({ success: true }))
       .catch(err => {
         console.error('[Offscreen] Start failed:', err);
@@ -58,6 +58,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       else sess.recorder.resume();
       sendResponse({ success: true });
     } catch (err) { sendResponse({ success: false, error: err.message }); }
+    return false;
+  }
+
+  if (request.type === MESSAGES.TOGGLE_PLAYBACK_MUTE) {
+    const sess = sessions.get(request.tabId);
+    if (!sess) { sendResponse({ success: false }); return false; }
+    const newMuted = !sess.playbackMuted;
+    sess.playbackMuted = newMuted;
+    sess.splitter.setSilentMode(newMuted);
+    sendResponse({ success: true, muted: newMuted });
     return false;
   }
 
@@ -124,7 +134,7 @@ function releaseWebLock() {
 
 const AUDIO_CTX_LIMIT = 6; // Chrome caps AudioContexts per document at ~6
 
-async function startSession(tabId, streamId, drmBypass, audioFormat = 'wav') {
+async function startSession(tabId, streamId, drmBypass, audioFormat = 'wav', continueMode = false, originalTabId = null, tabUrl = '', tabTitle = '') {
   if (sessions.has(tabId)) throw new Error(`Session for tab ${tabId} already active`);
 
   if (audioFormat === 'wav' || audioFormat === 'mp3') {
@@ -134,11 +144,14 @@ async function startSession(tabId, streamId, drmBypass, audioFormat = 'wav') {
     }
   }
 
-  const tabIdStr = String(tabId);
-  const onSave = (chunk) => saveChunk(tabIdStr, chunk);
+  // In continue mode, preserve existing chunks under the original tab's key
+  const storeTabId = (continueMode && originalTabId) ? String(originalTabId) : String(tabId);
+  const onSave = (chunk) => saveChunk(storeTabId, chunk);
 
-  await clearChunks(tabIdStr);
-  await setMetadata(tabIdStr, { format: audioFormat, startTime: Date.now(), sampleRate: 44100 });
+  if (!continueMode) {
+    await clearChunks(storeTabId);
+    await setMetadata(storeTabId, { format: audioFormat, startTime: Date.now(), sampleRate: 44100, tabUrl, tabTitle });
+  }
 
   ensureKeepAlive();
   await ensureWebLock();
@@ -147,8 +160,10 @@ async function startSession(tabId, streamId, drmBypass, audioFormat = 'wav') {
   try {
     stream = await getMediaStream(streamId, drmBypass);
   } catch (err) {
-    await clearChunks(tabIdStr);
-    await clearMetadata(tabIdStr);
+    if (!continueMode) {
+      await clearChunks(storeTabId);
+      await clearMetadata(storeTabId);
+    }
     releaseKeepAliveIfIdle();
     throw err;
   }
@@ -164,9 +179,9 @@ async function startSession(tabId, streamId, drmBypass, audioFormat = 'wav') {
 
   const { recordStream, audioContext, sourceNode } = splitter.setup(stream, drmBypass);
 
-  // Register session BEFORE starting encoders so handleTrackEnded finds it
-  // if a track-end event fires during encoder setup.
-  sessions.set(tabId, { stream, splitter, recorder, wavEncoder, mp3Encoder, format: audioFormat, tabIdStr });
+  // storeTabId ensures new chunks land under the original session's key when continuing,
+  // so exportSession merges both the pre-crash and post-continue audio into one file.
+  sessions.set(tabId, { stream, splitter, recorder, wavEncoder, mp3Encoder, format: audioFormat, tabIdStr: storeTabId });
 
   if (audioFormat === 'wav') {
     await wavEncoder.start(audioContext, sourceNode, onSave, err => console.error('[Offscreen] WavEncoder error:', err));

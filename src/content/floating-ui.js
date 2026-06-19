@@ -17,6 +17,7 @@ import { RECORDING_STATES } from '../shared/constants.js';
   let state = RECORDING_STATES.INACTIVE;
   let startTime = 0;
   let timerInterval = null;
+  let tabMuted = false;
   const pausedByUs = new Set();
 
   // ── Build UI ──
@@ -143,6 +144,15 @@ import { RECORDING_STATES } from '../shared/constants.js';
         background: rgba(248, 81, 73, 0.18);
         color: #f85149;
       }
+
+      .btn-mute.muted {
+        color: #e3b341;
+      }
+
+      .btn-mute:hover {
+        background: rgba(227, 179, 65, 0.15);
+        color: #e3b341;
+      }
     `;
 
     const html = `
@@ -150,6 +160,7 @@ import { RECORDING_STATES } from '../shared/constants.js';
         <div class="dot"></div>
         <div class="timer" id="timer">00:00:00</div>
         <div class="sep"></div>
+        <button class="btn btn-mute" id="muteBtn" title="Mute tab speakers (recording continues)">🔊</button>
         <button class="btn" id="pauseResumeBtn" title="Pause / Resume">⏸</button>
         <button class="btn btn-stop" id="stopBtn" title="Stop & Save">⏹</button>
       </div>
@@ -205,7 +216,21 @@ import { RECORDING_STATES } from '../shared/constants.js';
 
   // ── Events ──
 
+  function updateMuteBtn() {
+    const btn = shadowRoot.getElementById('muteBtn');
+    if (!btn) return;
+    btn.textContent = tabMuted ? '🔇' : '🔊';
+    btn.title = tabMuted ? 'Unmute tab speakers' : 'Mute tab speakers (recording continues)';
+    btn.classList.toggle('muted', tabMuted);
+  }
+
   function setupEvents() {
+    shadowRoot.getElementById('muteBtn').addEventListener('click', () => {
+      chrome.runtime.sendMessage({ type: MESSAGES.TOGGLE_PLAYBACK_MUTE, target: 'background' }, (resp) => {
+        if (resp?.success) { tabMuted = resp.muted; updateMuteBtn(); }
+      });
+    });
+
     shadowRoot.getElementById('pauseResumeBtn').addEventListener('click', () => {
       const type = state === RECORDING_STATES.RECORDING
         ? MESSAGES.PAUSE_RECORDING
@@ -279,6 +304,7 @@ import { RECORDING_STATES } from '../shared/constants.js';
   function cleanup() {
     if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
     pausedByUs.clear();
+    tabMuted = false;
     if (container) {
       container.style.opacity = '0';
       setTimeout(() => { container?.remove(); }, 350);
